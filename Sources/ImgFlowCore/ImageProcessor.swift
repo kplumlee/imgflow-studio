@@ -4,6 +4,7 @@ import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 import Vision
+import AVFoundation
 import AppKit
 
 public enum ImageProcessorError: LocalizedError, Sendable {
@@ -127,6 +128,141 @@ public struct ImageProcessor: Sendable {
             throw ImageProcessorError.renderFailed("Failed to render foreground cutout.")
         }
         try writeCGImage(finalCG, to: destination, format: .png, quality: 1.0, preserveMetadataFrom: source)
+    }
+
+    /// Renders normalized brush strokes into a crisp white-on-black mask PNG for mflux inpainting.
+    public func renderMaskPNG(
+        strokes: [MaskBrushStroke],
+        width: Int,
+        height: Int,
+        invert: Bool = false,
+        outputURL: URL
+    ) throws {
+        guard width >= 16, height >= 16, width <= 16384, height <= 16384 else {
+            throw ImageProcessorError.invalidDimensions(width, height)
+        }
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            throw ImageProcessorError.renderFailed("Failed to create grayscale mask context.")
+        }
+
+        // Fill background: black (unmasked) or white if inverted
+        ctx.setFillColor(gray: invert ? 1.0 : 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let minDim = CGFloat(min(width, height))
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        for stroke in strokes where !stroke.points.isEmpty {
+            let paintWhite = invert ? stroke.isEraser : !stroke.isEraser
+            let gray: CGFloat = paintWhite ? 1.0 : 0.0
+            let radius = max(2.0, stroke.normalizedRadius * minDim)
+            ctx.setStrokeColor(gray: gray, alpha: 1.0)
+            ctx.setFillColor(gray: gray, alpha: 1.0)
+            ctx.setLineWidth(radius * 2.0)
+
+            // Convert SwiftUI top-left normalized coords to CoreGraphics bottom-left coords
+            let cgPts = stroke.points.map { CGPoint(x: $0.x * CGFloat(width), y: (1.0 - $0.y) * CGFloat(height)) }
+            if cgPts.count == 1 {
+                let p = cgPts[0]
+                ctx.fillEllipse(in: CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
+            } else {
+                ctx.beginPath()
+                ctx.move(to: cgPts[0])
+                for p in cgPts.dropFirst() { ctx.addLine(to: p) }
+                ctx.strokePath()
+            }
+        }
+
+        guard let maskCG = ctx.makeImage() else {
+            throw ImageProcessorError.renderFailed("Failed to extract mask CGImage.")
+        }
+        try writeCGImage(maskCG, to: outputURL, format: .png, quality: 1.0, preserveMetadataFrom: nil)
+    }
+
+    /// Renders a live downsampled preview CGImage with non-destructive CoreImage photo adjustments applied.
+    public func renderAdjustedPreviewCGImage(
+        source: URL,
+        adjustments: PhotoAdjustments,
+        maxPixelSize: Int = 1400
+    ) -> CGImage? {
+        guard let baseCG = loadThumbnailCGImage(from: source, maxPixelSize: maxPixelSize) else { return nil }
+        if adjustments.isIdentity { return baseCG }
+        let ci = CIImage(cgImage: baseCG)
+        let graded = adjustments.apply(to: ci)
+        return Self.sharedCIContext.createCGImage(graded, from: ci.extent)
+    }
+
+    /// Applies non-destructive CoreImage photo adjustments at full source resolution and writes a new file preserving EXIF.
+    public func applyPhotoAdjustments(
+        source: URL,
+        adjustments: PhotoAdjustments,
+        destination: URL,
+        format: OutputImageFormat,
+        quality: Double = 0.94
+    ) throws {
+        guard let ciOriented = CIImage(contentsOf: source, options: [.applyOrientationProperty: true]) else {
+            throw ImageProcessorError.unreadableImage(source)
+        }
+        let graded = adjustments.isIdentity ? ciOriented : adjustments.apply(to: ciOriented)
+        guard let finalCG = Self.sharedCIContext.createCGImage(graded, from: ciOriented.extent) else {
+            throw ImageProcessorError.renderFailed("Failed to render adjusted image.")
+        }
+        try writeCGImage(finalCG, to: destination, format: format, quality: quality, preserveMetadataFrom: source)
+    }
+
+    /// Extracts real video dimensions & duration using AVAsset (for Gallery metadata).
+    public func inspectVideo(at url: URL) async -> (width: Int, height: Int, duration: Double) {
+        let asset = AVURLAsset(url: url)
+        let dur = (try? await asset.load(.duration)).map { CMTimeGetSeconds($0) } ?? 0
+        if let track = (try? await asset.loadTracks(withMediaType: .video))?.first,
+           let natSize = try? await track.load(.naturalSize),
+           let transform = try? await track.load(.preferredTransform) {
+            let rect = CGRect(origin: .zero, size: natSize).applying(transform)
+            return (Int(abs(rect.width).rounded()), Int(abs(rect.height).rounded()), dur.isFinite ? dur : 0)
+        }
+        return (0, 0, dur.isFinite ? dur : 0)
+    }
+
+    /// Generates a real video frame thumbnail CGImage via AVAssetImageGenerator.
+    public func loadVideoThumbnailCGImage(from url: URL, maxPixelSize: Int = 640, atSeconds: Double = 0.25) async -> CGImage? {
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+        let targetTime = CMTime(seconds: max(0, atSeconds), preferredTimescale: 600)
+        if let cg = try? await gen.image(at: targetTime).image {
+            return cg
+        }
+        return try? await gen.image(at: .zero).image
+    }
+
+    /// Extracts a full-resolution PNG still frame from a video file (so it can be upscaled or re-edited).
+    public func extractVideoFrame(from url: URL, atSeconds: Double = 0.0, destination: URL) async throws {
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        let targetTime = CMTime(seconds: max(0, atSeconds), preferredTimescale: 600)
+        let cg: CGImage
+        if let exact = try? await gen.image(at: targetTime).image {
+            cg = exact
+        } else if let first = try? await gen.image(at: .zero).image {
+            cg = first
+        } else {
+            throw ImageProcessorError.renderFailed("Could not extract frame from \(url.lastPathComponent)")
+        }
+        try writeCGImage(cg, to: destination, format: .png, quality: 1.0, preserveMetadataFrom: nil)
     }
 
     private func writeCGImage(

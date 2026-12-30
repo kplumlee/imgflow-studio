@@ -32,16 +32,18 @@ struct ImgFlowStudioApp: App {
                     .keyboardShortcut("1", modifiers: .command)
                 Button("Edit & Compose Tab") { state.selectedTab = .edit }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("Upscale Tab") { state.selectedTab = .upscale }
+                Button("Inpaint (Brush) Tab") { state.selectedTab = .inpaint }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("24H Wallpaper Tab") { state.selectedTab = .wallpaper }
+                Button("Upscale Tab") { state.selectedTab = .upscale }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("Video Studio Tab") { state.selectedTab = .video }
+                Button("24H Wallpaper Tab") { state.selectedTab = .wallpaper }
                     .keyboardShortcut("5", modifiers: .command)
-                Button("Gallery Tab") { state.selectedTab = .gallery }
+                Button("Video Studio Tab") { state.selectedTab = .video }
                     .keyboardShortcut("6", modifiers: .command)
-                Button("Queue & Models Tab") { state.selectedTab = .queueAndModels }
+                Button("Gallery Tab") { state.selectedTab = .gallery }
                     .keyboardShortcut("7", modifiers: .command)
+                Button("Queue & Models Tab") { state.selectedTab = .queueAndModels }
+                    .keyboardShortcut("8", modifiers: .command)
                 Divider()
                 Button("Refresh Gallery & Models") {
                     state.refreshEnvironment()

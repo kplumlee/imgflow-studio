@@ -12,7 +12,12 @@ struct GalleryView: View {
 
     private var filteredItems: [GalleryItem] {
         let base = state.galleryItems.filter { item in
-            let catOK = (filter == .all || item.category == filter)
+            let catOK: Bool
+            switch filter {
+            case .all: catOK = true
+            case .favorites: catOK = state.isFavorite(item.url)
+            default: catOK = (item.category == filter)
+            }
             let searchOK = searchText.isEmpty ||
                 item.title.localizedCaseInsensitiveContains(searchText) ||
                 (item.embeddedPrompt?.localizedCaseInsensitiveContains(searchText) ?? false) ||
@@ -46,7 +51,7 @@ struct GalleryView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 340)
+                    .frame(maxWidth: 420)
 
                     TextField("Search titles, prompts, models…", text: $searchText)
                         .textFieldStyle(.roundedBorder)
@@ -88,7 +93,13 @@ struct GalleryView: View {
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 14) {
                             ForEach(filteredItems) { item in
-                                GalleryCard(item: item, isSelected: selectedItemID == item.id, tileHeight: tileSize * 0.48)
+                                GalleryCard(
+                                    item: item,
+                                    isSelected: selectedItemID == item.id,
+                                    isFavorite: state.isFavorite(item.url),
+                                    tileHeight: tileSize * 0.48,
+                                    onToggleFavorite: { state.toggleFavorite(item.url) }
+                                )
                                     .onTapGesture(count: 2) {
                                         selectedItemID = item.id
                                         if item.isVideo {
@@ -101,13 +112,20 @@ struct GalleryView: View {
                                         selectedItemID = item.id
                                     }
                                     .contextMenu {
+                                        Button(state.isFavorite(item.url) ? "Remove Favorite ★" : "Favorite ★") {
+                                            state.toggleFavorite(item.url)
+                                        }
+                                        Divider()
                                         if item.isVideo {
                                             Button("Open in QuickTime") { NSWorkspace.shared.open(item.url) }
+                                            Button("Extract Still Frame (PNG)") { state.extractFrameFromVideo(item.url) }
                                             Button("Reveal in Finder") { state.revealInFinder(item.url) }
                                         } else {
                                             Button("Quick Inspect / Zoom") {
                                                 openImageLightbox(for: item)
                                             }
+                                            Button("Adjust & Color Grade…") { state.adjustSheetURL = item.url }
+                                            Button("Inpaint (Brush)") { state.sendToInpaint(item.url) }
                                             Button("Animate in Video Studio") { state.sendToVideo(item.url) }
                                             Button("Set as Desktop Wallpaper") { state.applyDesktop(item.url) }
                                             Button("Remove Background (Apple Vision)") { state.removeBackground(from: item.url) }
@@ -156,13 +174,25 @@ struct GalleryView: View {
                                 }
                         }
 
-                        Text(item.title)
-                            .font(.headline)
-                            .textSelection(.enabled)
+                        HStack {
+                            Text(item.title)
+                                .font(.headline)
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button {
+                                state.toggleFavorite(item.url)
+                            } label: {
+                                Image(systemName: state.isFavorite(item.url) ? "star.fill" : "star")
+                                    .foregroundStyle(state.isFavorite(item.url) ? .yellow : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Toggle Favorite")
+                        }
 
                         HStack(spacing: 6) {
                             if item.isVideo {
-                                MetricPill(text: "MP4 Video", tint: .purple)
+                                let durStr = item.durationSeconds.map { String(format: " · %.1fs", $0) } ?? ""
+                                MetricPill(text: "MP4\(durStr)", tint: .purple)
                             } else if item.isDynamicHEIC {
                                 MetricPill(text: "24H · \(item.frameCount) Frames", tint: .accentColor)
                             }
@@ -203,6 +233,11 @@ struct GalleryView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
 
+                                Button("Extract Still Frame (PNG)") {
+                                    state.extractFrameFromVideo(item.url)
+                                }
+                                .frame(maxWidth: .infinity)
+
                                 Button("Reveal in Finder") { state.revealInFinder(item.url) }
                                     .frame(maxWidth: .infinity)
                             } else {
@@ -217,18 +252,25 @@ struct GalleryView: View {
                                 HStack {
                                     Button("Zoom") { openImageLightbox(for: item) }
                                         .frame(maxWidth: .infinity)
-                                    Button("Animate") { state.sendToVideo(item.url) }
+                                    Button("Adjust") { state.adjustSheetURL = item.url }
                                         .frame(maxWidth: .infinity)
-                                    Button("Remove BG") { state.removeBackground(from: item.url) }
+                                    Button("Inpaint") { state.sendToInpaint(item.url) }
                                         .frame(maxWidth: .infinity)
                                 }
 
                                 HStack {
-                                    Button("Send to Edit") { state.sendToEdit(item.url) }
+                                    Button("Edit") { state.sendToEdit(item.url) }
                                         .frame(maxWidth: .infinity)
-                                    Button("Send to Upscale") { state.sendToUpscale(item.url) }
+                                    Button("Upscale") { state.sendToUpscale(item.url) }
+                                        .frame(maxWidth: .infinity)
+                                    Button("Animate") { state.sendToVideo(item.url) }
                                         .frame(maxWidth: .infinity)
                                 }
+
+                                Button("Remove Background (Apple Vision)") {
+                                    state.removeBackground(from: item.url)
+                                }
+                                .frame(maxWidth: .infinity)
 
                                 if item.embeddedPrompt != nil {
                                     Button("Reuse Full Recipe in Generate") { state.reuseMetadata(from: item) }
@@ -294,7 +336,9 @@ struct GalleryView: View {
 private struct GalleryCard: View {
     let item: GalleryItem
     let isSelected: Bool
+    let isFavorite: Bool
     let tileHeight: CGFloat
+    let onToggleFavorite: () -> Void
 
     @State private var isHovering = false
 
@@ -302,35 +346,43 @@ private struct GalleryCard: View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 if item.isVideo {
-                    ZStack {
-                        LinearGradient(colors: [.indigo.opacity(0.45), .black.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                        Image(systemName: "play.circle.fill")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.white.opacity(0.9))
-                    }
-                    .frame(height: max(96, tileHeight))
-                    .frame(maxWidth: .infinity)
+                    AsyncVideoThumbnail(url: item.url, maxPixelSize: 560)
+                        .frame(height: max(96, tileHeight))
+                        .frame(maxWidth: .infinity)
+                        .clipped()
                 } else {
                     AsyncDiskImage(url: item.url, contentMode: .fill, maxPixelSize: 560)
                         .frame(height: max(96, tileHeight))
                         .frame(maxWidth: .infinity)
                         .clipped()
                 }
-                if item.isVideo {
-                    Text("VIDEO")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(6)
-                } else if item.isDynamicHEIC {
-                    Text("24H")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(6)
+                HStack(spacing: 4) {
+                    if isFavorite || isHovering {
+                        Button(action: onToggleFavorite) {
+                            Image(systemName: isFavorite ? "star.fill" : "star")
+                                .font(.caption2)
+                                .foregroundStyle(isFavorite ? .yellow : .white)
+                                .padding(4)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if item.isVideo {
+                        let durLabel = item.durationSeconds.map { String(format: "%.1fs", $0) } ?? "VIDEO"
+                        Text(durLabel)
+                            .font(.caption2.bold().monospacedDigit())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    } else if item.isDynamicHEIC {
+                        Text("24H")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
                 }
+                .padding(6)
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
 
@@ -338,13 +390,13 @@ private struct GalleryCard: View {
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
             HStack {
-                if item.isVideo {
-                    Text("MP4 Video")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else if item.pixelWidth > 0 {
+                if item.pixelWidth > 0 {
                     Text("\(item.pixelWidth)×\(item.pixelHeight)")
                         .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else if item.isVideo {
+                    Text("MP4 Video")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()

@@ -130,31 +130,65 @@ struct GenerateView: View {
 
                     StudioSectionCard(
                         title: "Model & Quality",
-                        trailingBadge: state.isModelInstalled(s.genModel) ? "Cached Locally" : "Downloads on First Run"
+                        trailingBadge: s.genCompareMode ? "\(s.genCompareModels.count) Selected" : (state.isModelInstalled(s.genModel) ? "Cached Locally" : "Downloads on First Run")
                     ) {
-                        Picker("Model", selection: modelBinding) {
-                            ForEach(GenerationModel.allCases) { m in
-                                Text("\(m.displayName)\(state.isModelInstalled(m) ? " ✓" : "")").tag(m)
-                            }
-                        }
+                        Toggle("Compare Models Side-by-Side (Same Prompt & Seed)", isOn: $s.genCompareMode)
+                            .font(.callout.weight(.medium))
 
-                        HStack(spacing: 6) {
-                            MetricPill(text: s.genModel.categoryTag, tint: .accentColor)
-                            MetricPill(
-                                text: "\(s.genModel.recommendedMinRAMGB) GB+ RAM",
-                                tint: state.hardware.memoryGB >= s.genModel.recommendedMinRAMGB ? .green : .orange
-                            )
-                            if s.genModel.supportsImg2Img {
-                                MetricPill(text: "Img2Img", tint: .purple)
+                        if s.genCompareMode {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 6)], spacing: 6) {
+                                ForEach(GenerationModel.allCases) { m in
+                                    let picked = s.genCompareModels.contains(m)
+                                    Button {
+                                        if picked {
+                                            s.genCompareModels.remove(m)
+                                        } else if s.genCompareModels.count < 4 {
+                                            s.genCompareModels.insert(m)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(picked ? Color.accentColor : .secondary)
+                                            Text(m.shortName)
+                                                .font(.caption)
+                                                .lineLimit(1)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(picked ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                            if s.genModel.supportsLoRA {
-                                MetricPill(text: "LoRA", tint: .teal)
+                            Text("Pick 2 to 4 models to render side-by-side with the exact same seed.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Picker("Model", selection: modelBinding) {
+                                ForEach(GenerationModel.allCases) { m in
+                                    Text("\(m.displayName)\(state.isModelInstalled(m) ? " ✓" : "")").tag(m)
+                                }
                             }
-                        }
 
-                        Text(s.genModel.summary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                MetricPill(text: s.genModel.categoryTag, tint: .accentColor)
+                                MetricPill(
+                                    text: "\(s.genModel.recommendedMinRAMGB) GB+ RAM",
+                                    tint: state.hardware.memoryGB >= s.genModel.recommendedMinRAMGB ? .green : .orange
+                                )
+                                if s.genModel.supportsImg2Img {
+                                    MetricPill(text: "Img2Img", tint: .purple)
+                                }
+                                if s.genModel.supportsLoRA {
+                                    MetricPill(text: "LoRA", tint: .teal)
+                                }
+                            }
+
+                            Text(s.genModel.summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
 
                         Picker("Quantization", selection: $s.genQuantize) {
                             ForEach(QuantizationLevel.allCases) { q in
@@ -353,14 +387,23 @@ struct GenerateView: View {
                     Button {
                         state.enqueueGenerate()
                     } label: {
-                        Label("Generate (\(s.genModel.shortName)\(s.genUseSeedVR2 ? " + SeedVR2" : ""))", systemImage: "sparkles")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
+                        Label(
+                            s.genCompareMode
+                                ? "Compare \(s.genCompareModels.count) Models Side-by-Side"
+                                : "Generate (\(s.genModel.shortName)\(s.genUseSeedVR2 ? " + SeedVR2" : ""))",
+                            systemImage: s.genCompareMode ? "square.grid.2x2.fill" : "sparkles"
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(s.genPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !s.engineLocation.isReady)
+                    .disabled(
+                        s.genPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                        !s.engineLocation.isReady ||
+                        (s.genCompareMode && s.genCompareModels.count < 2)
+                    )
                 }
                 .padding(18)
             }
@@ -372,6 +415,50 @@ struct GenerateView: View {
 
                 if let liveStep = state.liveStepPreviewURL, state.activeJob != nil {
                     LiveStepPreviewPane(url: liveStep, label: "Live Step Preview")
+                } else if state.genCompareMode && !state.latestCompareResults.isEmpty {
+                    HStack {
+                        MetricPill(text: "Model Bakeoff (\(state.latestCompareResults.count) Models)", tint: .accentColor)
+                        Spacer()
+                        Button("Clear Comparison") { state.latestCompareResults.removeAll() }
+                            .controlSize(.small)
+                    }
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                            ForEach(Array(state.latestCompareResults.enumerated()), id: \.offset) { idx, pair in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ZStack(alignment: .topLeading) {
+                                        AsyncDiskImage(url: pair.url, contentMode: .fit, maxPixelSize: 1200)
+                                            .frame(maxWidth: .infinity)
+                                            .frame(height: 250)
+                                            .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 10))
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .onTapGesture(count: 2) {
+                                                state.openLightbox(urls: state.latestCompareResults.map(\.url), startAt: idx)
+                                            }
+                                        MetricPill(text: pair.model.shortName, tint: .accentColor)
+                                            .padding(8)
+                                    }
+                                    HStack(spacing: 6) {
+                                        Button("Zoom") { state.openLightbox(urls: state.latestCompareResults.map(\.url), startAt: idx) }
+                                        Button("Upscale") { state.sendToUpscale(pair.url) }
+                                        Button("Adjust") { state.adjustSheetURL = pair.url }
+                                        Button("Animate") { state.sendToVideo(pair.url) }
+                                        Spacer()
+                                        Button {
+                                            state.toggleFavorite(pair.url)
+                                        } label: {
+                                            Image(systemName: state.isFavorite(pair.url) ? "star.fill" : "star")
+                                                .foregroundStyle(state.isFavorite(pair.url) ? .yellow : .secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .controlSize(.mini)
+                                }
+                                .padding(8)
+                                .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                    }
                 } else if !state.latestGeneratedURLs.isEmpty {
                     let safeIdx = min(selectedPreviewIndex, state.latestGeneratedURLs.count - 1)
                     let currentURL = state.latestGeneratedURLs[safeIdx]
@@ -416,8 +503,11 @@ struct GenerateView: View {
                         Button("Animate") { state.sendToVideo(currentURL) }
                         Button("Export…") { state.exportSheetURL = currentURL }
                         Menu("More") {
+                            Button("Adjust & Color Grade…") { state.adjustSheetURL = currentURL }
+                            Button("Inpaint (Brush)") { state.sendToInpaint(currentURL) }
                             Button("Remove Background (Apple Vision)") { state.removeBackground(from: currentURL) }
                             Button("Send to Upscale") { state.sendToUpscale(currentURL) }
+                            Button(state.isFavorite(currentURL) ? "Remove Favorite ★" : "Add to Favorites ☆") { state.toggleFavorite(currentURL) }
                             Button("Set as Desktop Wallpaper") { state.applyDesktop(currentURL) }
                             Divider()
                             Button("Copy Image") { state.copyImageToClipboard(currentURL) }

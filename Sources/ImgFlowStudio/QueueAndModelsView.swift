@@ -57,6 +57,8 @@ struct QueueAndModelsView: View {
                             JobRowCard(
                                 job: job,
                                 onRemove: { state.removeQueuedJob(id: job.id) },
+                                onRetry: { state.retryJob(job) },
+                                onLoadSettings: { state.loadJobSettings(job) },
                                 onReveal: { state.revealInFinder($0) },
                                 onInspect: { urls in
                                     if case .video = job.kind, let first = urls.first {
@@ -326,6 +328,8 @@ struct QueueAndModelsView: View {
 private struct JobRowCard: View {
     let job: StudioJob
     let onRemove: () -> Void
+    let onRetry: () -> Void
+    let onLoadSettings: () -> Void
     let onReveal: (URL) -> Void
     let onInspect: ([URL]) -> Void
     @State private var showLog = false
@@ -375,6 +379,17 @@ private struct JobRowCard: View {
                     Button("Inspect") { onInspect(urls) }
                         .controlSize(.small)
                     Button("Reveal Output") { onReveal(first) }
+                        .controlSize(.small)
+                }
+                if case .failed = job.status {
+                    Button("Retry") { onRetry() }
+                        .controlSize(.small)
+                } else if case .cancelled = job.status {
+                    Button("Retry") { onRetry() }
+                        .controlSize(.small)
+                }
+                if job.status.isTerminal {
+                    Button("Load Settings") { onLoadSettings() }
                         .controlSize(.small)
                 }
                 Spacer()

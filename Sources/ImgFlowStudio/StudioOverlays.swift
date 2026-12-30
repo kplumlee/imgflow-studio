@@ -17,6 +17,7 @@ struct ImageLightboxSheet: View {
     @State private var dragStartOffset: CGSize = .zero
     @State private var dimensionsLabel: String = ""
     @State private var localExportURL: IdentifiableURL? = nil
+    @State private var localAdjustURL: IdentifiableURL? = nil
 
     private var currentURL: URL? {
         guard !urls.isEmpty else { return nil }
@@ -140,6 +141,13 @@ struct ImageLightboxSheet: View {
                 // Bottom Action Bar
                 if let url = currentURL {
                     HStack(spacing: 10) {
+                        Button("Adjust") {
+                            localAdjustURL = IdentifiableURL(url: url)
+                        }
+                        Button("Inpaint") {
+                            state.sendToInpaint(url)
+                            onDismiss()
+                        }
                         Button("Animate") {
                             state.sendToVideo(url)
                             onDismiss()
@@ -180,6 +188,12 @@ struct ImageLightboxSheet: View {
         .sheet(item: $localExportURL) { wrapped in
             ExportImageSheet(sourceURL: wrapped.url) {
                 localExportURL = nil
+            }
+            .environment(state)
+        }
+        .sheet(item: $localAdjustURL) { wrapped in
+            AdjustImageSheet(sourceURL: wrapped.url) {
+                localAdjustURL = nil
             }
             .environment(state)
         }

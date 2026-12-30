@@ -17,6 +17,50 @@ enum DisplayResolutionHelper {
     }
 }
 
+/// Draws a native macOS progress bar overlay onto the app's Dock icon while any GPU job is active.
+@MainActor
+enum DockProgressController {
+    private static var lastBucket: Int = -1
+
+    static func update(progress: Double) {
+        let clamped = min(1.0, max(0.0, progress))
+        let bucket = Int((clamped * 50.0).rounded())
+        guard bucket != lastBucket else { return }
+        lastBucket = bucket
+
+        guard let baseIcon = NSApp.applicationIconImage else { return }
+        let size = NSSize(width: 128, height: 128)
+        let img = NSImage(size: size)
+        img.lockFocus()
+        baseIcon.draw(in: NSRect(origin: .zero, size: size))
+
+        // Crisp dark pill track at bottom of Dock icon
+        let trackRect = NSRect(x: 12, y: 12, width: size.width - 24, height: 14)
+        let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: 7, yRadius: 7)
+        NSColor.black.withAlphaComponent(0.75).setFill()
+        trackPath.fill()
+        NSColor.white.withAlphaComponent(0.35).setStroke()
+        trackPath.lineWidth = 1.0
+        trackPath.stroke()
+
+        let fillWidth = max(10, (trackRect.width - 4) * clamped)
+        let fillRect = NSRect(x: trackRect.minX + 2, y: trackRect.minY + 2, width: fillWidth, height: trackRect.height - 4)
+        let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 5, yRadius: 5)
+        NSColor.controlAccentColor.setFill()
+        fillPath.fill()
+        img.unlockFocus()
+
+        NSApp.dockTile.contentView = NSImageView(image: img)
+        NSApp.dockTile.display()
+    }
+
+    static func clear() {
+        lastBucket = -1
+        NSApp.dockTile.contentView = nil
+        NSApp.dockTile.display()
+    }
+}
+
 /// Thread-safe in-memory thumbnail cache keyed by path + mtime so overwritten files never display stale pixels.
 final class StudioImageCache: @unchecked Sendable {
     static let shared = StudioImageCache()
@@ -624,7 +668,8 @@ struct ActiveJobProgressBar: View {
             HStack(spacing: 12) {
                 ProgressView(value: prog)
                     .frame(maxWidth: .infinity)
-                Text("\(stage) — \(Int(prog * 100))%")
+                let etaSuffix = state.formattedActiveETA(progress: prog).map { " · \($0)" } ?? ""
+                Text("\(stage) — \(Int(prog * 100))%\(etaSuffix)")
                     .font(.caption.monospacedDigit())
                     .lineLimit(1)
                 Button("Cancel") { state.cancelActiveJob() }
@@ -632,6 +677,50 @@ struct ActiveJobProgressBar: View {
             }
             .padding(10)
             .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
+/// Real first-frame video thumbnail with caching and clean play-badge overlay.
+struct AsyncVideoThumbnail: View {
+    let url: URL
+    var maxPixelSize: Int = 560
+    @State private var image: NSImage? = nil
+
+    private var cacheKey: String {
+        "vthumb#\(url.path)#\(maxPixelSize)"
+    }
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                LinearGradient(colors: [.indigo.opacity(0.45), .black.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+            Image(systemName: "play.circle.fill")
+                .font(.system(size: 32))
+                .foregroundStyle(.white.opacity(0.92))
+                .shadow(color: .black.opacity(0.5), radius: 6)
+        }
+        .task(id: cacheKey) {
+            if let cached = StudioImageCache.shared.image(for: cacheKey) {
+                self.image = cached
+                return
+            }
+            let target = url
+            let maxPx = maxPixelSize
+            let key = cacheKey
+            let loaded: NSImage? = await Task.detached(priority: .utility) {
+                guard let cg = await ImageProcessor().loadVideoThumbnailCGImage(from: target, maxPixelSize: maxPx) else { return nil }
+                let ns = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                StudioImageCache.shared.store(ns, for: key, path: target.path)
+                return ns
+            }.value
+            guard !Task.isCancelled else { return }
+            self.image = loaded
         }
     }
 }

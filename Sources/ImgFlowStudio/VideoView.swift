@@ -352,6 +352,9 @@ struct VideoView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
+                        Button("Extract Still Frame") {
+                            state.extractFrameFromVideo(videoURL)
+                        }
                         Button("Open in QuickTime") {
                             NSWorkspace.shared.open(videoURL)
                         }

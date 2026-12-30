@@ -466,3 +466,57 @@ import UniformTypeIdentifiers
     #expect(box.progress == 0.5)
     #expect(box.lines.contains("RESOLVED_SNAPSHOT_DIR=/tmp/ok"))
 }
+
+@Test func inpaintArgumentsMatchFibo2AndFluxFill() {
+    let runner = EngineRunner()
+    let tmp = FileManager.default.temporaryDirectory
+    let src = tmp.appendingPathComponent("photo.png")
+    let mask = tmp.appendingPathComponent("mask.png")
+    let out = tmp.appendingPathComponent("out.png")
+
+    let fiboReq = InpaintRequest(sourceImage: src, maskImage: mask, prompt: "Replace with red vintage jacket", model: .fibo2EditTurbo, steps: 8, guidance: 3.5, lowRAM: true, outputDirectory: tmp)
+    let fiboArgs = runner.buildInpaintArguments(request: fiboReq, width: 1024, height: 1024, seed: 12, outputPath: out)
+    #expect(fiboArgs.contains("--image-paths") && fiboArgs.contains("--mask-path"))
+    #expect(!fiboArgs.contains("--vae-tiling"))
+
+    let fillReq = InpaintRequest(sourceImage: src, maskImage: mask, prompt: "Remove power lines", model: .fluxDevFill, steps: 20, guidance: 30.0, lowRAM: true, outputDirectory: tmp)
+    let fillArgs = runner.buildInpaintArguments(request: fillReq, width: 1024, height: 1024, seed: 13, outputPath: out)
+    #expect(fillArgs.contains("--image-path") && fillArgs.contains("--masked-image-path"))
+    #expect(fillArgs.contains("--vae-tiling"))
+}
+
+@Test func maskPNGRenderingAndPhotoAdjustmentsRoundTrip() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("imgflow_v4_\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    let proc = ImageProcessor()
+    let maskURL = tmp.appendingPathComponent("mask.png")
+    let strokes = [
+        MaskBrushStroke(points: [CGPoint(x: 0.2, y: 0.2), CGPoint(x: 0.8, y: 0.8)], normalizedRadius: 0.1, isEraser: false),
+        MaskBrushStroke(points: [CGPoint(x: 0.5, y: 0.5)], normalizedRadius: 0.04, isEraser: true),
+    ]
+    try proc.renderMaskPNG(strokes: strokes, width: 256, height: 256, invert: false, outputURL: maskURL)
+    let maskInfo = proc.inspectImage(at: maskURL)
+    #expect(maskInfo.width == 256 && maskInfo.height == 256)
+
+    // Test real-time CoreImage PhotoAdjustments preview & full-res export
+    let gradedURL = tmp.appendingPathComponent("graded.jpg")
+    let look = FilmLookPreset.kodakWarm.adjustments
+    #expect(!look.isIdentity)
+    let previewCG = proc.renderAdjustedPreviewCGImage(source: maskURL, adjustments: look, maxPixelSize: 128)
+    #expect(previewCG != nil)
+    try proc.applyPhotoAdjustments(source: maskURL, adjustments: look, destination: gradedURL, format: .jpeg, quality: 0.92)
+    let gradedInfo = proc.inspectImage(at: gradedURL)
+    #expect(gradedInfo.width == 256 && gradedInfo.height == 256)
+}
+
+@Test func favoritesPersistenceRoundTrip() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("imgflow_fav_\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let store = StudioLibraryStore(baseDirectory: tmp)
+    let favs: Set<String> = ["/tmp/a.heic", "/tmp/b.mp4"]
+    try store.saveFavorites(favs)
+    #expect(store.loadFavorites() == favs)
+}

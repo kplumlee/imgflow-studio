@@ -721,6 +721,8 @@ public struct WallpaperRequest: Sendable, Codable {
 public enum StudioJobKind: Sendable, Codable {
     case generate(GenerationRequest)
     case edit(EditRequest)
+    case inpaint(InpaintRequest)
+    case compareModels(CompareModelsRequest)
     case upscale(UpscaleRequest)
     case wallpaper(WallpaperRequest)
     case video(VideoRequest)
@@ -729,6 +731,8 @@ public enum StudioJobKind: Sendable, Codable {
         switch self {
         case .generate(let r): return "Generate: \(r.prompt.prefix(46))"
         case .edit(let r): return "Edit: \(r.prompt.prefix(46))"
+        case .inpaint(let r): return "Inpaint (\(r.model.shortName)): \(r.prompt.prefix(36))"
+        case .compareModels(let r): return "Compare \(r.models.count) Models: \(r.prompt.prefix(32))"
         case .upscale(let r): return "Upscale: \(r.inputImage.lastPathComponent)"
         case .wallpaper(let r): return "24H Wallpaper: \(r.sceneName)"
         case .video(let r): return "Video (\(r.model.shortName)): \(r.prompt.prefix(40))"
@@ -739,6 +743,8 @@ public enum StudioJobKind: Sendable, Codable {
         switch self {
         case .generate: return "Generate"
         case .edit: return "Edit"
+        case .inpaint: return "Inpaint"
+        case .compareModels: return "Compare"
         case .upscale: return "SeedVR2"
         case .wallpaper: return "24H HEIC"
         case .video: return "Video"
@@ -791,6 +797,7 @@ public struct GalleryItem: Identifiable, Hashable, Sendable {
     public let frameCount: Int
     public let isDynamicHEIC: Bool
     public let isVideo: Bool
+    public let durationSeconds: Double?
     public let metadata: MFluxMetadata
 
     public var embeddedPrompt: String? { metadata.prompt }
@@ -807,6 +814,7 @@ public struct GalleryItem: Identifiable, Hashable, Sendable {
         frameCount: Int,
         isDynamicHEIC: Bool,
         isVideo: Bool = false,
+        durationSeconds: Double? = nil,
         metadata: MFluxMetadata = MFluxMetadata()
     ) {
         self.id = url
@@ -820,12 +828,14 @@ public struct GalleryItem: Identifiable, Hashable, Sendable {
         self.frameCount = frameCount
         self.isDynamicHEIC = isDynamicHEIC
         self.isVideo = isVideo
+        self.durationSeconds = durationSeconds
         self.metadata = metadata
     }
 }
 
 public enum GalleryCategory: String, CaseIterable, Identifiable, Sendable {
     case all = "All"
+    case favorites = "★ Favorites"
     case generated = "AI Studio"
     case videos = "Videos"
     case wallpapers = "24H Wallpapers"

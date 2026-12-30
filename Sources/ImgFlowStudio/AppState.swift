@@ -6,6 +6,7 @@ import ImgFlowCore
 public enum StudioTab: String, CaseIterable, Identifiable, Sendable {
     case generate = "Generate"
     case edit = "Edit & Compose"
+    case inpaint = "Inpaint (Brush)"
     case upscale = "Upscale (SeedVR2)"
     case wallpaper = "24H Wallpaper"
     case video = "Video Studio"
@@ -18,6 +19,7 @@ public enum StudioTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .generate: return "sparkles"
         case .edit: return "wand.and.stars"
+        case .inpaint: return "paintbrush.pointed"
         case .upscale: return "arrow.up.left.and.arrow.down.right"
         case .wallpaper: return "sun.and.horizon"
         case .video: return "film.stack"
@@ -37,6 +39,7 @@ final class AppState {
     var lightboxIndex: Int = 0
     var showLightbox: Bool = false
     var exportSheetURL: URL? = nil
+    var adjustSheetURL: URL? = nil
 
     // Hardware & Environment
     let hardware: SystemHardwareInfo = SystemHardwareInfo.current()
@@ -79,8 +82,14 @@ final class AppState {
     var hfTokenInput: String = ""
     var hfTokenSaved = false
 
-    // Saved Prompt Presets
+    // Saved Prompt Presets & Favorites
     var savedPresets: [SavedPromptPreset] = []
+    var favoritePaths: Set<String> = []
+
+    // Multi-Model Compare Bakeoff
+    var genCompareMode: Bool = false
+    var genCompareModels: Set<GenerationModel> = [.flux3Klein, .flux2Klein4B]
+    var latestCompareResults: [(model: GenerationModel, url: URL)] = []
 
     // Generate tab state
     var genPrompt: String = ""
@@ -122,6 +131,21 @@ final class AppState {
     var editSeedVR2Res: Int = AspectPreset.wide16x9.seedVR2ShortSide
     var editFormat: OutputImageFormat = .png
     var latestEditedURL: URL? = nil
+
+    // Inpaint (Brush) tab state
+    var inpaintSourceURL: URL? = nil
+    var inpaintPrompt: String = ""
+    var inpaintModel: InpaintModel = .fibo2EditTurbo
+    var inpaintQuantize: QuantizationLevel = .q8
+    var inpaintSteps: Int = InpaintModel.fibo2EditTurbo.defaultSteps
+    var inpaintGuidance: Double = InpaintModel.fibo2EditTurbo.defaultGuidance
+    var inpaintSeedText: String = ""
+    var inpaintUseSeedVR2: Bool = false
+    var inpaintFormat: OutputImageFormat = .png
+    var inpaintStrokes: [MaskBrushStroke] = []
+    var inpaintRedoStrokes: [MaskBrushStroke] = []
+    var inpaintInvertMask: Bool = false
+    var latestInpaintedURL: URL? = nil
 
     // Upscale tab state
     var upscaleInputURL: URL? = nil
@@ -185,6 +209,7 @@ final class AppState {
 
     // Queue & Live Step Preview
     var jobs: [StudioJob] = []
+    var activeJobStartedAt: Date? = nil
     var liveStepPreviewURL: URL? = nil
     var statusBanner: String? = nil
 
@@ -247,6 +272,7 @@ final class AppState {
         let defaultQ = hw.defaultQuantization()
         self.genQuantize = defaultQ
         self.editQuantize = defaultQ
+        self.inpaintQuantize = defaultQ
         self.upscaleQuantize = defaultQ
         self.wpQuantize = defaultQ
         if hw.memoryGB < 32 {
@@ -266,6 +292,7 @@ final class AppState {
         }
 
         self.savedPresets = libraryStore.loadPresets()
+        self.favoritePaths = libraryStore.loadFavorites()
         self.jobs = libraryStore.loadHistory()
         self.showOnboarding = !engineLocation.isReady
 
@@ -307,6 +334,34 @@ final class AppState {
 
     func isVideoModelInstalled(_ model: VideoModel) -> Bool {
         cachedModels.first(where: { $0.modelKey == model.rawValue })?.isInstalled ?? false
+    }
+
+    func isInpaintModelInstalled(_ model: InpaintModel) -> Bool {
+        cachedModels.first(where: { $0.modelKey == model.rawValue })?.isInstalled ?? false
+    }
+
+    func isFavorite(_ url: URL) -> Bool {
+        favoritePaths.contains(url.path)
+    }
+
+    func toggleFavorite(_ url: URL) {
+        if favoritePaths.contains(url.path) {
+            favoritePaths.remove(url.path)
+        } else {
+            favoritePaths.insert(url.path)
+        }
+        try? libraryStore.saveFavorites(favoritePaths)
+    }
+
+    func formattedActiveETA(progress: Double) -> String? {
+        guard let started = activeJobStartedAt, progress >= 0.08, progress < 0.99 else { return nil }
+        let elapsed = Date().timeIntervalSince(started)
+        guard elapsed >= 2.0 else { return nil }
+        let remaining = Int((elapsed * (1.0 - progress) / progress).rounded())
+        if remaining < 60 { return "~\(remaining)s left" }
+        let m = remaining / 60
+        let s = remaining % 60
+        return "~\(m)m \(s)s left"
     }
 
     func openLightbox(urls: [URL], startAt index: Int = 0) {
@@ -657,6 +712,10 @@ final class AppState {
     }
 
     func enqueueGenerate() {
+        if genCompareMode {
+            enqueueCompareModels()
+            return
+        }
         let trimmed = genPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let req = GenerationRequest(
@@ -684,6 +743,72 @@ final class AppState {
             outputDirectory: outputDirectory
         )
         enqueueJob(.generate(req))
+    }
+
+    func enqueueCompareModels() {
+        let trimmed = genPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ordered = GenerationModel.allCases.filter { genCompareModels.contains($0) }
+        guard !trimmed.isEmpty, ordered.count >= 2 else {
+            showBanner("Select at least 2 models to compare side-by-side.")
+            return
+        }
+        let seed = Int(genSeedText.trimmingCharacters(in: .whitespaces)) ?? Int.random(in: 1000...999_999)
+        let req = CompareModelsRequest(
+            prompt: trimmed,
+            negativePrompt: genNegativePrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            models: ordered,
+            preset: genPreset,
+            customWidth: clampImageDim(genCustomWidth),
+            customHeight: clampImageDim(genCustomHeight),
+            quantize: genQuantize,
+            seed: seed,
+            lowRAM: lowRAMMode,
+            outputFormat: genFormat,
+            outputDirectory: outputDirectory
+        )
+        enqueueJob(.compareModels(req))
+    }
+
+    func enqueueInpaint() {
+        let trimmed = inpaintPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let src = inpaintSourceURL, !trimmed.isEmpty else { return }
+        guard !inpaintStrokes.isEmpty || inpaintInvertMask else {
+            showBanner("Paint over the area you want to replace first.")
+            return
+        }
+        let strokes = inpaintStrokes
+        let invert = inpaintInvertMask
+        let proc = processor
+        let fm = FileManager.default
+        let maskDir = fm.temporaryDirectory.appendingPathComponent("imgflow_masks", isDirectory: true)
+        try? fm.createDirectory(at: maskDir, withIntermediateDirectories: true)
+        let maskURL = maskDir.appendingPathComponent("mask_\(UUID().uuidString).png")
+
+        let info = proc.inspectImage(at: src)
+        let base = AspectPreset.alignedBaseSize(targetWidth: max(512, info.width), targetHeight: max(512, info.height))
+        do {
+            try proc.renderMaskPNG(strokes: strokes, width: base.width, height: base.height, invert: invert, outputURL: maskURL)
+        } catch {
+            showBanner("Could not create mask: \(error.localizedDescription)")
+            return
+        }
+
+        let req = InpaintRequest(
+            sourceImage: src,
+            maskImage: maskURL,
+            prompt: trimmed,
+            model: inpaintModel,
+            quantize: inpaintQuantize,
+            steps: inpaintSteps,
+            guidance: inpaintGuidance,
+            seed: Int(inpaintSeedText.trimmingCharacters(in: .whitespaces)),
+            lowRAM: lowRAMMode,
+            useSeedVR2: inpaintUseSeedVR2,
+            upscalerModel: genUpscalerModel,
+            outputFormat: inpaintFormat,
+            outputDirectory: outputDirectory
+        )
+        enqueueJob(.inpaint(req))
     }
 
     func enqueueEdit() {
@@ -834,6 +959,91 @@ final class AppState {
         try? libraryStore.saveHistory(jobs)
     }
 
+    func retryJob(_ job: StudioJob) {
+        enqueueJob(job.kind)
+        showBanner("Re-queued: \(job.kind.title)")
+    }
+
+    func loadJobSettings(_ job: StudioJob) {
+        switch job.kind {
+        case .generate(let r):
+            genCompareMode = false
+            genPrompt = r.prompt
+            genNegativePrompt = r.negativePrompt
+            genModel = r.model
+            genPreset = r.preset
+            genCustomWidth = r.customWidth
+            genCustomHeight = r.customHeight
+            genQuantize = r.quantize
+            genSteps = r.steps
+            genGuidance = r.guidance
+            genSeedText = r.seed.map(String.init) ?? ""
+            genBatchCount = r.batchCount
+            genUseSeedVR2 = r.useSeedVR2
+            genFormat = r.outputFormat
+            selectedTab = .generate
+        case .compareModels(let r):
+            genCompareMode = true
+            genCompareModels = Set(r.models)
+            genPrompt = r.prompt
+            genNegativePrompt = r.negativePrompt
+            genPreset = r.preset
+            genSeedText = String(r.seed)
+            selectedTab = .generate
+        case .edit(let r):
+            editReferenceImages = r.referenceImages
+            editPrompt = r.prompt
+            editModel = r.model
+            editPreset = r.preset
+            editSteps = r.steps
+            editGuidance = r.guidance
+            editSeedText = r.seed.map(String.init) ?? ""
+            editUseSeedVR2 = r.useSeedVR2
+            selectedTab = .edit
+        case .inpaint(let r):
+            inpaintSourceURL = r.sourceImage
+            inpaintPrompt = r.prompt
+            inpaintModel = r.model
+            inpaintSteps = r.steps
+            inpaintGuidance = r.guidance
+            inpaintSeedText = r.seed.map(String.init) ?? ""
+            selectedTab = .inpaint
+        case .upscale(let r):
+            upscaleInputURL = r.inputImage
+            upscaleModel = r.upscalerModel
+            upscaleShortSide = r.targetShortSide
+            upscaleSoftness = r.softness
+            selectedTab = .upscale
+        case .wallpaper(let r):
+            wpSceneName = r.sceneName
+            wpBaseDescription = r.baseDescription
+            wpModel = r.model
+            wpSteps = r.steps
+            wpTargetWidth = r.targetWidth
+            wpTargetHeight = r.targetHeight
+            wpPhaseCount = r.phaseCount
+            wpDawnMood = r.dawnMood
+            wpSunsetMood = r.sunsetMood
+            wpNightMood = r.nightMood
+            selectedTab = .wallpaper
+        case .video(let r):
+            vidPrompt = r.prompt
+            vidNegativePrompt = r.negativePrompt
+            vidModel = r.model
+            vidLTXPipeline = r.ltxPipeline
+            vidWanScheduler = r.wanScheduler
+            vidNumFrames = r.numFrames
+            vidFPS = r.fps
+            vidSteps = r.steps
+            vidCFGScale = r.cfgScale
+            vidEnableAudio = r.enableAudio
+            vidStartImage = r.startImage
+            vidEndImage = r.endImage
+            selectedTab = .video
+        }
+        showBanner("Loaded settings from history.")
+    }
+
     // MARK: - Instant Neural Engine Tools & Cross-Tab Workflows
 
     func removeBackground(from sourceURL: URL) {
@@ -882,6 +1092,38 @@ final class AppState {
         selectedTab = .upscale
     }
 
+    func sendToInpaint(_ url: URL) {
+        inpaintSourceURL = url
+        inpaintStrokes = []
+        inpaintRedoStrokes = []
+        inpaintInvertMask = false
+        latestInpaintedURL = nil
+        selectedTab = .inpaint
+    }
+
+    func extractFrameFromVideo(_ videoURL: URL) {
+        let proc = processor
+        let outDir = outputDirectory
+        showBanner("Extracting crisp PNG frame from \(videoURL.lastPathComponent)…")
+        Task.detached(priority: .userInitiated) {
+            do {
+                let stem = videoURL.deletingPathExtension().lastPathComponent
+                let dest = outDir.appendingPathComponent("\(stem)_frame.png")
+                try await proc.extractVideoFrame(from: videoURL, atSeconds: 0.25, destination: dest)
+                StudioImageCache.shared.invalidate(url: dest)
+                await MainActor.run {
+                    self.latestGeneratedURLs = [dest]
+                    self.refreshGallery()
+                    self.showBanner("Saved still frame: \(dest.lastPathComponent)")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showBanner("Frame extraction failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     func sendToVideo(_ url: URL) {
         vidStartImage = url
         selectedTab = .video
@@ -917,6 +1159,10 @@ final class AppState {
         editReferenceImages.removeAll { $0 == url }
         if genInitImage == url { genInitImage = nil }
         if upscaleInputURL == url { upscaleInputURL = nil }
+        if inpaintSourceURL == url { inpaintSourceURL = nil; inpaintStrokes = [] }
+        if latestInpaintedURL == url { latestInpaintedURL = nil }
+        latestCompareResults.removeAll { $0.url == url }
+        if favoritePaths.remove(url.path) != nil { try? libraryStore.saveFavorites(favoritePaths) }
         if vidStartImage == url { vidStartImage = nil }
         if vidEndImage == url { vidEndImage = nil }
     }
@@ -1015,7 +1261,7 @@ final class AppState {
             let imgExts: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff"]
             let vidExts: Set<String> = ["mp4", "mov"]
 
-            func scan(_ dir: URL, category: GalleryCategory) {
+            func scan(_ dir: URL, category: GalleryCategory) async {
                 guard let files = try? fm.contentsOfDirectory(
                     at: dir,
                     includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey],
@@ -1027,17 +1273,19 @@ final class AppState {
                     guard let vals = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
                           vals.isRegularFile == true else { continue }
                     if category == .videos, vidExts.contains(ext) {
+                        let vInfo = await proc.inspectVideo(at: f)
                         collected.append(GalleryItem(
                             url: f,
                             title: f.deletingPathExtension().lastPathComponent,
                             category: .videos,
                             modifiedAt: vals.contentModificationDate ?? .distantPast,
                             fileSizeBytes: Int64(vals.fileSize ?? 0),
-                            pixelWidth: 0,
-                            pixelHeight: 0,
+                            pixelWidth: vInfo.width,
+                            pixelHeight: vInfo.height,
                             frameCount: 1,
                             isDynamicHEIC: false,
                             isVideo: true,
+                            durationSeconds: vInfo.duration > 0 ? vInfo.duration : nil,
                             metadata: MFluxMetadata()
                         ))
                     } else if category != .videos, imgExts.contains(ext) {
@@ -1059,9 +1307,9 @@ final class AppState {
                 }
             }
 
-            scan(outDir, category: .generated)
-            scan(vidDir, category: .videos)
-            scan(wpDir, category: .wallpapers)
+            await scan(outDir, category: .generated)
+            await scan(vidDir, category: .videos)
+            await scan(wpDir, category: .wallpapers)
             guard !Task.isCancelled else { return }
             collected.sort { $0.modifiedAt > $1.modifiedAt }
 
@@ -1078,6 +1326,8 @@ final class AppState {
         guard !isProcessingQueue else { return }
         guard let nextIdx = jobs.lastIndex(where: { $0.status == .queued }) else { return }
         isProcessingQueue = true
+        activeJobStartedAt = Date()
+        DockProgressController.update(progress: 0.02)
         // Mark running synchronously so removeQueuedJob cannot race before the Task begins.
         jobs[nextIdx].status = .running(stage: "Starting…", progress: 0.0)
         let jobID = jobs[nextIdx].id
@@ -1088,8 +1338,10 @@ final class AppState {
         activeJobTask = Task {
             await executeJob(id: jobID, kind: kind, cacheRoot: cacheRoot, hfToken: hfToken)
             self.liveStepPreviewURL = nil
+            self.activeJobStartedAt = nil
             self.isProcessingQueue = false
             self.activeJobTask = nil
+            DockProgressController.clear()
             try? self.libraryStore.saveHistory(self.jobs)
             self.refreshGallery()
             self.refreshEnvironment()
@@ -1099,9 +1351,9 @@ final class AppState {
 
     private func updateJob(id: UUID, stage: String, progress: Double) {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
-            // Never allow late async progress callbacks to overwrite a finished/cancelled/failed job.
             guard !jobs[idx].status.isTerminal else { return }
             jobs[idx].status = .running(stage: stage, progress: progress)
+            DockProgressController.update(progress: progress)
         }
     }
 
@@ -1125,6 +1377,14 @@ final class AppState {
             case .edit(let req):
                 outputs = try await runEditJob(id: id, req: req, cacheRoot: cacheRoot, hfToken: hfToken)
                 latestEditedURL = outputs.first
+            case .inpaint(let req):
+                outputs = try await runInpaintJob(id: id, req: req, cacheRoot: cacheRoot, hfToken: hfToken)
+                latestInpaintedURL = outputs.first
+            case .compareModels(let req):
+                let pairs = try await runCompareModelsJob(id: id, req: req, cacheRoot: cacheRoot, hfToken: hfToken)
+                latestCompareResults = pairs
+                outputs = pairs.map(\.url)
+                latestGeneratedURLs = outputs
             case .upscale(let req):
                 outputs = try await runUpscaleJob(id: id, req: req, cacheRoot: cacheRoot, hfToken: hfToken)
                 latestUpscaledURL = outputs.first
@@ -1614,6 +1874,143 @@ final class AppState {
             }
         )
         return outURL
+    }
+
+    private func runInpaintJob(id: UUID, req: InpaintRequest, cacheRoot: URL, hfToken: String?) async throws -> [URL] {
+        let fm = FileManager.default
+        try fm.createDirectory(at: req.outputDirectory, withIntermediateDirectories: true)
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("imgflow_inpaint_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: tempDir)
+            try? fm.removeItem(at: req.maskImage)
+        }
+
+        let proc = self.processor
+        let srcInfo = proc.inspectImage(at: req.sourceImage)
+        let (baseW, baseH) = AspectPreset.alignedBaseSize(targetWidth: max(512, srcInfo.width), targetHeight: max(512, srcInfo.height))
+        let alignedSrc = tempDir.appendingPathComponent("src_aligned.png")
+        try await Task.detached(priority: .userInitiated) {
+            try proc.resizeAndExport(source: req.sourceImage, destination: alignedSrc, targetWidth: baseW, targetHeight: baseH, format: .png)
+        }.value
+
+        var alignedReq = req
+        alignedReq.sourceImage = alignedSrc
+        let seed = req.seed ?? Int.random(in: 1000...999_999)
+        let rawOut = tempDir.appendingPathComponent("inpainted.png")
+        let args = runner.buildInpaintArguments(request: alignedReq, width: baseW, height: baseH, seed: seed, outputPath: rawOut)
+
+        updateJob(id: id, stage: "\(req.model.shortName)", progress: 0.05)
+        try await runner.runInpaint(
+            model: req.model,
+            arguments: args,
+            cacheRoot: cacheRoot,
+            hfToken: hfToken,
+            onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
+            onProgress: { p in
+                let frac = req.useSeedVR2 ? (0.05 + p * 0.67) : (0.05 + p * 0.92)
+                Task { @MainActor in self.updateJob(id: id, stage: "\(req.model.shortName)", progress: frac) }
+            }
+        )
+        try Task.checkCancellation()
+
+        let stem = req.sourceImage.deletingPathExtension().lastPathComponent
+        let finalURL = req.outputDirectory.appendingPathComponent("\(slugify(stem))_inpaint_\(seed).\(req.outputFormat.rawValue)")
+
+        if req.useSeedVR2 {
+            let upURL = tempDir.appendingPathComponent("inpainted_up.png")
+            let shortSide = max(1080, min(srcInfo.width > 0 ? srcInfo.width : baseW, srcInfo.height > 0 ? srcInfo.height : baseH))
+            updateJob(id: id, stage: "SeedVR2 Upscale", progress: 0.72)
+            try await runner.runSeedVR2Upscale(
+                upscaler: req.upscalerModel,
+                quantize: req.quantize,
+                inputImage: rawOut,
+                targetShortSide: min(2560, shortSide),
+                softness: 0.0,
+                seed: seed,
+                lowRAM: req.lowRAM,
+                outputPath: upURL,
+                cacheRoot: cacheRoot,
+                hfToken: hfToken,
+                onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
+                onProgress: { p in
+                    Task { @MainActor in self.updateJob(id: id, stage: "SeedVR2 Upscale", progress: 0.72 + p * 0.26) }
+                }
+            )
+            try await Task.detached(priority: .userInitiated) {
+                try proc.convertImage(source: upURL, destination: finalURL, format: req.outputFormat)
+            }.value
+        } else {
+            try await Task.detached(priority: .userInitiated) {
+                try proc.convertImage(source: rawOut, destination: finalURL, format: req.outputFormat)
+            }.value
+        }
+        return [finalURL]
+    }
+
+    private func runCompareModelsJob(id: UUID, req: CompareModelsRequest, cacheRoot: URL, hfToken: String?) async throws -> [(model: GenerationModel, url: URL)] {
+        let fm = FileManager.default
+        try fm.createDirectory(at: req.outputDirectory, withIntermediateDirectories: true)
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("imgflow_cmp_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let (baseW, baseH) = req.preset == .custom
+            ? AspectPreset.alignedBaseSize(targetWidth: req.customWidth, targetHeight: req.customHeight)
+            : req.preset.baseGenerationSize
+        let slug = slugify(req.prompt)
+        let proc = self.processor
+        let total = Double(max(1, req.models.count))
+        var results: [(model: GenerationModel, url: URL)] = []
+
+        for (idx, model) in req.models.enumerated() {
+            try Task.checkCancellation()
+            let stage = "Compare (\(idx + 1)/\(req.models.count)): \(model.shortName)"
+            let baseProg = Double(idx) / total
+            updateJob(id: id, stage: stage, progress: max(0.02, baseProg))
+
+            let rawURL = tempDir.appendingPathComponent("cmp_\(model.rawValue).png")
+            let singleReq = GenerationRequest(
+                prompt: req.prompt,
+                negativePrompt: req.negativePrompt,
+                model: model,
+                preset: req.preset,
+                customWidth: req.customWidth,
+                customHeight: req.customHeight,
+                quantize: req.quantize,
+                steps: model.defaultSteps,
+                guidance: model.defaultGuidance,
+                seed: req.seed,
+                batchCount: 1,
+                lowRAM: req.lowRAM,
+                useSeedVR2: false,
+                outputFormat: req.outputFormat,
+                outputDirectory: req.outputDirectory
+            )
+            let args = runner.buildGenerateArguments(
+                request: singleReq,
+                width: baseW,
+                height: baseH,
+                seeds: [req.seed],
+                outputTemplate: rawURL.path
+            )
+            try await runner.runGenerate(
+                model: model,
+                arguments: args,
+                cacheRoot: cacheRoot,
+                hfToken: hfToken,
+                onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
+                onProgress: { p in
+                    Task { @MainActor in self.updateJob(id: id, stage: stage, progress: baseProg + (p / total)) }
+                }
+            )
+            let finalURL = req.outputDirectory.appendingPathComponent("\(slug)_\(model.rawValue)_\(req.seed).\(req.outputFormat.rawValue)")
+            try await Task.detached(priority: .userInitiated) {
+                try proc.convertImage(source: rawURL, destination: finalURL, format: req.outputFormat)
+            }.value
+            results.append((model: model, url: finalURL))
+        }
+        return results
     }
 
     private func slugify(_ text: String) -> String {

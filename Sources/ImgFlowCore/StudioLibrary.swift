@@ -185,6 +185,21 @@ public struct StudioLibraryStore: Sendable {
 
     private var presetsURL: URL { baseDirectory.appendingPathComponent("prompt_presets.json") }
     private var historyURL: URL { baseDirectory.appendingPathComponent("job_history.json") }
+    private var favoritesURL: URL { baseDirectory.appendingPathComponent("favorites.json") }
+
+    public func loadFavorites() -> Set<String> {
+        guard let data = try? Data(contentsOf: favoritesURL),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(decoded)
+    }
+
+    public func saveFavorites(_ paths: Set<String>) throws {
+        try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(Array(paths).sorted())
+        try data.write(to: favoritesURL, options: .atomic)
+    }
 
     public func loadPresets() -> [SavedPromptPreset] {
         guard let data = try? Data(contentsOf: presetsURL),

@@ -74,6 +74,11 @@ struct ContentView: View {
                             }
                             ProgressView(value: prog)
                                 .controlSize(.small)
+                            if let eta = state.formattedActiveETA(progress: prog) {
+                                Text(eta)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                     }
 
@@ -95,6 +100,7 @@ struct ContentView: View {
                     switch state.selectedTab {
                     case .generate: GenerateView()
                     case .edit: EditView()
+                    case .inpaint: InpaintView()
                     case .upscale: UpscaleView()
                     case .wallpaper: WallpaperView()
                     case .video: VideoView()
@@ -129,6 +135,15 @@ struct ContentView: View {
         )) { wrapped in
             ExportImageSheet(sourceURL: wrapped.url) {
                 state.exportSheetURL = nil
+            }
+            .environment(state)
+        }
+        .sheet(item: Binding(
+            get: { state.adjustSheetURL.map(IdentifiableURL.init) },
+            set: { state.adjustSheetURL = $0?.url }
+        )) { wrapped in
+            AdjustImageSheet(sourceURL: wrapped.url) {
+                state.adjustSheetURL = nil
             }
             .environment(state)
         }

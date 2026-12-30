@@ -114,6 +114,23 @@ public struct ModelStore: Sendable {
             ))
         }
 
+        for inp in InpaintModel.allCases {
+            let match = bestMatch(for: inp.cacheMatchTokens)
+            results.append(CachedModelStatus(
+                id: "inp:\(inp.rawValue)",
+                modelKey: inp.rawValue,
+                name: inp.displayName,
+                subtitle: inp.summary,
+                categoryTag: "Inpaint",
+                recommendedMinRAMGB: inp.recommendedMinRAMGB,
+                isInstalled: match.totalBytes > 100_000_000,
+                isVideoModel: false,
+                sizeBytes: match.totalBytes,
+                cachePath: match.totalBytes > 100_000_000 ? match.url : nil,
+                sharesCacheWithOtherVariant: false
+            ))
+        }
+
         for vid in VideoModel.allCases {
             let match = bestMatch(for: vid.cacheMatchTokens)
             results.append(CachedModelStatus(

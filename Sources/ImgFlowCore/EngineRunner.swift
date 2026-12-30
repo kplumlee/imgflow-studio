@@ -315,6 +315,58 @@ public actor EngineRunner {
         return args
     }
 
+    /// Builds exact capability-verified arguments for `mflux-generate-fibo2-edit` or `mflux-generate-fill`.
+    public nonisolated func buildInpaintArguments(
+        request: InpaintRequest,
+        width: Int,
+        height: Int,
+        seed: Int,
+        outputPath: URL
+    ) -> [String] {
+        var args = [
+            "--model", request.model.rawValue,
+            "--quantize", request.quantize.rawValue,
+            "--width", String(width),
+            "--height", String(height),
+            "--steps", String(request.steps),
+            "--guidance", String(format: "%.2f", request.guidance),
+            "--seed", String(seed),
+            "--prompt", request.prompt,
+            "--output", outputPath.path,
+        ]
+        switch request.model {
+        case .fibo2EditTurbo:
+            args += ["--image-paths", request.sourceImage.path, "--mask-path", request.maskImage.path]
+        case .fluxDevFill:
+            args += ["--image-path", request.sourceImage.path, "--masked-image-path", request.maskImage.path]
+        }
+        if request.lowRAM {
+            args.append("--low-ram")
+            if request.model == .fluxDevFill {
+                args.append("--vae-tiling")
+            }
+        }
+        return args
+    }
+
+    public func runInpaint(
+        model: InpaintModel,
+        arguments: [String],
+        cacheRoot: URL,
+        hfToken: String?,
+        onLine: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let exe = try resolveExecutable(named: model.executableName)
+        try await runManaged(
+            executable: exe,
+            arguments: arguments,
+            environment: StreamingProcessRunner.makeEnvironment(cacheRoot: cacheRoot, hfToken: hfToken),
+            onLine: onLine,
+            onProgress: onProgress
+        )
+    }
+
     public func runGenerate(
         model: GenerationModel,
         arguments: [String],

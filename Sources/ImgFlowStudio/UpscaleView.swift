@@ -124,6 +124,8 @@ struct UpscaleView: View {
                         Button("Export…") { state.exportSheetURL = after }
                         Button("Set Desktop") { state.applyDesktop(after) }
                         Menu("More") {
+                            Button("Adjust & Color Grade…") { state.adjustSheetURL = after }
+                            Button("Inpaint (Brush)") { state.sendToInpaint(after) }
                             Button("Animate in Video Studio") { state.sendToVideo(after) }
                             Button("Remove Background (Apple Vision)") { state.removeBackground(from: after) }
                             Divider()
