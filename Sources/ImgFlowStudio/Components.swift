@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVKit
 import UniformTypeIdentifiers
 import ImgFlowCore
 
@@ -16,23 +17,40 @@ enum DisplayResolutionHelper {
     }
 }
 
-/// Thread-safe in-memory thumbnail cache for smooth 120fps gallery & preview scrolling.
+/// Thread-safe in-memory thumbnail cache keyed by path + mtime so overwritten files never display stale pixels.
 final class StudioImageCache: @unchecked Sendable {
     static let shared = StudioImageCache()
     private let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 260
+        c.countLimit = 240
         c.totalCostLimit = 180 * 1024 * 1024
         return c
     }()
+    private let lock = NSLock()
+    private var keysByPath: [String: Set<String>] = [:]
 
     func image(for key: String) -> NSImage? {
         cache.object(forKey: key as NSString)
     }
 
-    func store(_ image: NSImage, for key: String) {
-        let cost = Int(image.size.width * image.size.height * 4)
-        cache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+    func store(_ image: NSImage, for key: String, path: String) {
+        let rep = image.representations.first
+        let pw = rep?.pixelsWide ?? Int(image.size.width)
+        let ph = rep?.pixelsHigh ?? Int(image.size.height)
+        let cost = max(1, pw * ph * 4)
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+        lock.lock()
+        keysByPath[path, default: []].insert(key)
+        lock.unlock()
+    }
+
+    func invalidate(url: URL) {
+        lock.lock()
+        let keys = keysByPath.removeValue(forKey: url.path) ?? []
+        lock.unlock()
+        for k in keys {
+            cache.removeObject(forKey: k as NSString)
+        }
     }
 }
 
@@ -42,27 +60,35 @@ struct AsyncDiskImage: View {
     var maxPixelSize: Int? = nil
     var frameIndex: Int = 0
     var enableDragOut: Bool = true
+    var bypassCache: Bool = false
 
     @State private var image: NSImage? = nil
+    @State private var loadFailed = false
 
-    private var cacheKey: String {
-        "\(url.path)#f\(frameIndex)#m\(maxPixelSize ?? 0)"
+    private var taskKey: String {
+        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+        return "\(url.path)#\(Int(mtime))#f\(frameIndex)#m\(maxPixelSize ?? 0)"
     }
 
     var body: some View {
         Group {
             if let image {
+                let imgView = Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
                 if enableDragOut {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: contentMode)
-                        .onDrag {
-                            NSItemProvider(contentsOf: url) ?? NSItemProvider()
-                        }
+                    imgView.onDrag {
+                        NSItemProvider(object: url as NSURL)
+                    }
                 } else {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: contentMode)
+                    imgView
+                }
+            } else if loadFailed {
+                ZStack {
+                    Color.secondary.opacity(0.08)
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
                 }
             } else {
                 ZStack {
@@ -71,16 +97,19 @@ struct AsyncDiskImage: View {
                 }
             }
         }
-        .task(id: cacheKey) {
-            if let cached = StudioImageCache.shared.image(for: cacheKey) {
+        .task(id: taskKey) {
+            loadFailed = false
+            let key = taskKey
+            let shouldCache = !bypassCache && maxPixelSize != nil
+            if shouldCache, let cached = StudioImageCache.shared.image(for: key) {
                 self.image = cached
                 return
             }
             let target = url
             let maxPx = maxPixelSize
             let idx = frameIndex
-            let key = cacheKey
             let loaded: NSImage? = await Task.detached(priority: .userInitiated) {
+                guard !Task.isCancelled else { return nil }
                 let proc = ImageProcessor()
                 let cg: CGImage?
                 if let maxPx {
@@ -89,17 +118,24 @@ struct AsyncDiskImage: View {
                     cg = proc.loadCGImage(from: target, frameIndex: idx)
                 } else {
                     if let img = NSImage(contentsOf: target) {
-                        StudioImageCache.shared.store(img, for: key)
                         return img
                     }
                     cg = proc.loadCGImage(from: target, frameIndex: 0)
                 }
                 guard let cg else { return nil }
                 let ns = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                StudioImageCache.shared.store(ns, for: key)
+                if shouldCache {
+                    StudioImageCache.shared.store(ns, for: key, path: target.path)
+                }
                 return ns
             }.value
-            self.image = loaded
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                self.image = loaded
+            } else {
+                self.image = nil
+                self.loadFailed = true
+            }
         }
     }
 }
@@ -200,11 +236,21 @@ struct BeforeAfterSlider: View {
         }
         .task(id: beforeURL) {
             let u = beforeURL
-            beforeImg = await Task.detached { NSImage(contentsOf: u) }.value
+            let loaded: NSImage? = await Task.detached(priority: .userInitiated) {
+                guard let cg = ImageProcessor().loadThumbnailCGImage(from: u, maxPixelSize: 2048) else { return nil }
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }.value
+            guard !Task.isCancelled else { return }
+            beforeImg = loaded
         }
         .task(id: afterURL) {
             let u = afterURL
-            afterImg = await Task.detached { NSImage(contentsOf: u) }.value
+            let loaded: NSImage? = await Task.detached(priority: .userInitiated) {
+                guard let cg = ImageProcessor().loadThumbnailCGImage(from: u, maxPixelSize: 2048) else { return nil }
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }.value
+            guard !Task.isCancelled else { return }
+            afterImg = loaded
         }
     }
 
@@ -215,6 +261,11 @@ struct BeforeAfterSlider: View {
                 Image(nsImage: img)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Image(systemName: "photo")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             HStack {
@@ -352,13 +403,18 @@ struct DynamicWallpaperPlayer: View {
             let extracted = await Task.detached(priority: .userInitiated) {
                 ImageProcessor().extractDynamicFrames(from: target)
             }.value
+            guard !Task.isCancelled else { return }
             self.frames = extracted
         }
         .task(id: isPlaying) {
             guard isPlaying, frames.count >= 2 else { return }
             while !Task.isCancelled && isPlaying {
-                try? await Task.sleep(for: .seconds(1.1))
-                guard isPlaying, !frames.isEmpty else { break }
+                do {
+                    try await Task.sleep(for: .seconds(1.1))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, isPlaying, !frames.isEmpty else { break }
                 withAnimation(.easeInOut(duration: 0.25)) {
                     selectedPosition = (selectedPosition + 1) % frames.count
                 }
@@ -376,6 +432,27 @@ struct DynamicWallpaperPlayer: View {
     }
 }
 
+/// Lifecycle-safe AVPlayer wrapper so SwiftUI body redraws never recreate or leak AVPlayer instances.
+struct InspectorVideoPlayer: View {
+    let url: URL
+    var autoplay: Bool = false
+    @State private var player: AVPlayer? = nil
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .task(id: url) {
+                player?.pause()
+                let next = AVPlayer(url: url)
+                player = next
+                if autoplay { next.play() }
+            }
+            .onDisappear {
+                player?.pause()
+                player = nil
+            }
+    }
+}
+
 struct ImageFileDropZone: View {
     let title: String
     let subtitle: String
@@ -383,6 +460,8 @@ struct ImageFileDropZone: View {
     let onSelect: ([URL]) -> Void
 
     @State private var isTargeted = false
+
+    nonisolated private static let allowedExts: Set<String> = ["png", "jpg", "jpeg", "heic", "webp", "tiff", "tif"]
 
     var body: some View {
         Button {
@@ -417,12 +496,35 @@ struct ImageFileDropZone: View {
         }
         .buttonStyle(.plain)
         .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
-            for provider in providers {
+            let targets = allowMultiple ? providers : Array(providers.prefix(1))
+            guard !targets.isEmpty else { return false }
+
+            final class OrderedCollector: @unchecked Sendable {
+                private let lock = NSLock()
+                private var items: [Int: URL] = [:]
+                func set(_ url: URL, at index: Int) {
+                    lock.lock(); items[index] = url; lock.unlock()
+                }
+                func ordered() -> [URL] {
+                    lock.lock(); defer { lock.unlock() }
+                    return items.keys.sorted().compactMap { items[$0] }
+                }
+            }
+
+            let collector = OrderedCollector()
+            let group = DispatchGroup()
+            for (idx, provider) in targets.enumerated() {
+                group.enter()
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    let ext = url.pathExtension.lowercased()
-                    guard ["png", "jpg", "jpeg", "heic", "webp", "tiff"].contains(ext) else { return }
-                    Task { @MainActor in onSelect([url]) }
+                    defer { group.leave() }
+                    guard let url, Self.allowedExts.contains(url.pathExtension.lowercased()) else { return }
+                    collector.set(url, at: idx)
+                }
+            }
+            group.notify(queue: .main) {
+                let urls = collector.ordered()
+                if !urls.isEmpty {
+                    onSelect(urls)
                 }
             }
             return true
@@ -451,6 +553,8 @@ func chooseDirectoryPanel(title: String, current: URL) -> URL? {
     return panel.runModal() == .OK ? panel.url : nil
 }
 
+// MARK: - Shared Lean Studio Building Blocks
+
 struct StudioSectionCard<Content: View>: View {
     let title: String
     var trailingBadge: String? = nil
@@ -466,7 +570,7 @@ struct StudioSectionCard<Content: View>: View {
                 Spacer()
                 if let trailingBadge {
                     Text(trailingBadge)
-                        .font(.caption2.weight(.medium))
+                        .font(.caption2.weight(.medium).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
@@ -493,5 +597,166 @@ struct MetricPill: View {
             .padding(.vertical, 3)
             .background(tint.opacity(0.16), in: Capsule())
             .foregroundStyle(tint == .secondary ? .primary : tint)
+    }
+}
+
+struct StatusToastPill: View {
+    let message: String
+
+    var body: some View {
+        Text(message)
+            .font(.callout.weight(.medium))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.ultraThickMaterial, in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+            .padding(.bottom, 18)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+}
+
+struct ActiveJobProgressBar: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        if let active = state.activeJob, case .running(let stage, let prog) = active.status {
+            HStack(spacing: 12) {
+                ProgressView(value: prog)
+                    .frame(maxWidth: .infinity)
+                Text("\(stage) — \(Int(prog * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .lineLimit(1)
+                Button("Cancel") { state.cancelActiveJob() }
+                    .controlSize(.small)
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
+struct LiveStepPreviewPane: View {
+    let url: URL
+    let label: String
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            AsyncDiskImage(url: url, contentMode: .fit, enableDragOut: false, bypassCache: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            Label(label, systemImage: "waveform.path.ecg")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(12)
+        }
+    }
+}
+
+struct EngineSetupWarningBanner: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        if !state.engineLocation.isReady {
+            HStack {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(.orange)
+                Text("MLX Engine not set up yet.")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Button("Run 1-Click Setup…") {
+                    state.showOnboarding = true
+                }
+                .controlSize(.small)
+            }
+            .padding(10)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
+struct StarterRecipeCard: View {
+    let category: String
+    let modelLabel: String
+    let title: String
+    let prompt: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    MetricPill(text: category, tint: .accentColor)
+                    Spacer()
+                    Text(modelLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Text(title)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                Text(prompt)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct ConditioningImageRow: View {
+    let labelPrefix: String
+    let url: URL
+    var strength: Binding<Double>? = nil
+    var range: ClosedRange<Double> = 0.1...0.95
+    let onClear: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                AsyncDiskImage(url: url, contentMode: .fill, maxPixelSize: 220, enableDragOut: false)
+                    .frame(width: 60, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(labelPrefix)\(url.lastPathComponent)")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if let strength {
+                        Text(String(format: "Strength: %.0f%%", strength.wrappedValue * 100))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("Clear", action: onClear)
+                    .controlSize(.small)
+            }
+            if let strength {
+                Slider(value: strength, in: range, step: 0.05)
+            }
+        }
+    }
+}
+
+struct MonospaceLogBox: View {
+    let lines: [String]
+    var height: CGFloat = 104
+
+    var body: some View {
+        ScrollView {
+            Text(lines.joined(separator: "\n"))
+                .font(.caption2.monospaced())
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
+        .frame(height: height)
+        .padding(8)
+        .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
     }
 }

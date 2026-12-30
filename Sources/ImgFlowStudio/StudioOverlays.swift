@@ -12,147 +12,181 @@ struct ImageLightboxSheet: View {
     let onDismiss: () -> Void
 
     @State private var zoom: CGFloat = 1.0
+    @State private var pinchStartZoom: CGFloat = 1.0
     @State private var offset: CGSize = .zero
     @State private var dragStartOffset: CGSize = .zero
     @State private var dimensionsLabel: String = ""
+    @State private var localExportURL: IdentifiableURL? = nil
 
-    private var currentURL: URL {
-        urls[min(max(0, currentIndex), max(0, urls.count - 1))]
+    private var currentURL: URL? {
+        guard !urls.isEmpty else { return nil }
+        return urls[min(max(0, currentIndex), urls.count - 1)]
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Top bar
-            HStack(spacing: 12) {
-                Text(currentURL.lastPathComponent)
-                    .font(.headline)
-                    .lineLimit(1)
-                if !dimensionsLabel.isEmpty {
-                    MetricPill(text: dimensionsLabel)
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                // Top bar
+                HStack(spacing: 12) {
+                    Text(currentURL?.lastPathComponent ?? "No Image")
+                        .font(.headline)
+                        .lineLimit(1)
+                    if !dimensionsLabel.isEmpty {
+                        MetricPill(text: dimensionsLabel)
+                    }
+                    if urls.count > 1 {
+                        MetricPill(text: "\(min(currentIndex + 1, urls.count)) / \(urls.count)")
+                    }
+                    Spacer()
+
+                    HStack(spacing: 4) {
+                        Button("Fit") { setZoom(1.0) }
+                        Button("200%") { setZoom(2.0) }
+                        Button("400%") { setZoom(4.0) }
+                        Button { setZoom(max(0.5, zoom - 0.5)) } label: { Image(systemName: "minus.magnifyingglass") }
+                        Button { setZoom(min(6.0, zoom + 0.5)) } label: { Image(systemName: "plus.magnifyingglass") }
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        onDismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.escape, modifiers: [])
                 }
-                if urls.count > 1 {
-                    MetricPill(text: "\(currentIndex + 1) / \(urls.count)")
-                }
-                Spacer()
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial)
 
-                HStack(spacing: 4) {
-                    Button { setZoom(1.0) } label: { Text("Fit") }
-                    Button { setZoom(2.0) } label: { Text("200%") }
-                    Button { setZoom(4.0) } label: { Text("400%") }
-                    Button { setZoom(max(0.5, zoom - 0.5)) } label: { Image(systemName: "minus.magnifyingglass") }
-                    Button { setZoom(min(6.0, zoom + 0.5)) } label: { Image(systemName: "plus.magnifyingglass") }
-                }
-                .controlSize(.small)
+                Divider()
 
-                Button {
-                    onDismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.escape, modifiers: [])
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.ultraThinMaterial)
+                // Zoomable Canvas
+                ZStack {
+                    Color.black.opacity(0.92)
 
-            Divider()
-
-            // Zoomable Canvas
-            ZStack {
-                Color.black.opacity(0.92)
-
-                AsyncDiskImage(url: currentURL, contentMode: .fit, maxPixelSize: nil, enableDragOut: false)
-                    .scaleEffect(zoom)
-                    .offset(offset)
-                    .gesture(
-                        DragGesture()
-                            .onChanged { val in
-                                guard zoom > 1.0 else { return }
-                                offset = CGSize(
-                                    width: dragStartOffset.width + val.translation.width,
-                                    height: dragStartOffset.height + val.translation.height
-                                )
+                    if let url = currentURL {
+                        AsyncDiskImage(url: url, contentMode: .fit, maxPixelSize: nil, enableDragOut: false)
+                            .scaleEffect(zoom)
+                            .offset(offset)
+                            .gesture(
+                                DragGesture()
+                                    .onChanged { val in
+                                        guard zoom > 1.0 else { return }
+                                        offset = CGSize(
+                                            width: dragStartOffset.width + val.translation.width,
+                                            height: dragStartOffset.height + val.translation.height
+                                        )
+                                    }
+                                    .onEnded { _ in
+                                        dragStartOffset = offset
+                                    }
+                            )
+                            .simultaneousGesture(
+                                MagnificationGesture()
+                                    .onChanged { value in
+                                        zoom = min(6.0, max(0.5, pinchStartZoom * value))
+                                    }
+                                    .onEnded { _ in
+                                        pinchStartZoom = zoom
+                                        if zoom <= 1.01 {
+                                            offset = .zero
+                                            dragStartOffset = .zero
+                                        }
+                                    }
+                            )
+                            .onTapGesture(count: 2) {
+                                setZoom(zoom > 1.1 ? 1.0 : 2.0)
                             }
-                            .onEnded { _ in
-                                dragStartOffset = offset
-                            }
-                    )
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { value in
-                                zoom = min(6.0, max(0.5, value))
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        setZoom(zoom > 1.1 ? 1.0 : 2.0)
+                    } else {
+                        ContentUnavailableView("No Image Available", systemImage: "photo")
                     }
 
-                if urls.count > 1 {
-                    HStack {
-                        Button {
-                            step(-1)
-                        } label: {
-                            Image(systemName: "chevron.left.circle.fill")
-                                .font(.system(size: 32))
-                                .foregroundStyle(.white.opacity(0.8))
-                        }
-                        .buttonStyle(.plain)
-                        .keyboardShortcut(.leftArrow, modifiers: [])
+                    if urls.count > 1 {
+                        HStack {
+                            Button {
+                                step(-1)
+                            } label: {
+                                Image(systemName: "chevron.left.circle.fill")
+                                    .font(.system(size: 32))
+                                    .foregroundStyle(.white.opacity(0.8))
+                            }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut(.leftArrow, modifiers: [])
 
+                            Spacer()
+
+                            Button {
+                                step(1)
+                            } label: {
+                                Image(systemName: "chevron.right.circle.fill")
+                                    .font(.system(size: 32))
+                                    .foregroundStyle(.white.opacity(0.8))
+                            }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut(.rightArrow, modifiers: [])
+                        }
+                        .padding(.horizontal, 20)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+                Divider()
+
+                // Bottom Action Bar
+                if let url = currentURL {
+                    HStack(spacing: 10) {
+                        Button("Animate") {
+                            state.sendToVideo(url)
+                            onDismiss()
+                        }
+                        Button("Remove Background") {
+                            state.removeBackground(from: url)
+                        }
+                        Button("Send to Edit") {
+                            state.sendToEdit(url)
+                            onDismiss()
+                        }
+                        Button("Send to Upscale") {
+                            state.sendToUpscale(url)
+                            onDismiss()
+                        }
+                        Button("Export…") {
+                            localExportURL = IdentifiableURL(url: url)
+                        }
                         Spacer()
-
-                        Button {
-                            step(1)
-                        } label: {
-                            Image(systemName: "chevron.right.circle.fill")
-                                .font(.system(size: 32))
-                                .foregroundStyle(.white.opacity(0.8))
-                        }
-                        .buttonStyle(.plain)
-                        .keyboardShortcut(.rightArrow, modifiers: [])
+                        Button("Copy") { state.copyImageToClipboard(url) }
+                        Button("Set Desktop") { state.applyDesktop(url) }
+                        Button("Reveal in Finder") { state.revealInFinder(url) }
+                            .buttonStyle(.borderedProminent)
                     }
-                    .padding(.horizontal, 20)
+                    .controlSize(.small)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
 
-            Divider()
-
-            // Bottom Action Bar
-            HStack(spacing: 10) {
-                Button("Remove Background") {
-                    state.removeBackground(from: currentURL)
-                }
-                Button("Send to Edit") {
-                    state.sendToEdit(currentURL)
-                    onDismiss()
-                }
-                Button("Send to Upscale") {
-                    state.sendToUpscale(currentURL)
-                    onDismiss()
-                }
-                Button("Export…") {
-                    state.exportSheetURL = currentURL
-                }
-                Spacer()
-                Button("Copy") { state.copyImageToClipboard(currentURL) }
-                Button("Set Desktop") { state.applyDesktop(currentURL) }
-                Button("Reveal in Finder") { state.revealInFinder(currentURL) }
-                    .buttonStyle(.borderedProminent)
+            if let banner = state.statusBanner {
+                StatusToastPill(message: banner)
+                    .padding(.bottom, 42)
             }
-            .controlSize(.small)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial)
         }
         .frame(minWidth: 960, minHeight: 680)
+        .sheet(item: $localExportURL) { wrapped in
+            ExportImageSheet(sourceURL: wrapped.url) {
+                localExportURL = nil
+            }
+            .environment(state)
+        }
         .task(id: currentURL) {
-            let target = currentURL
+            guard let target = currentURL else { dimensionsLabel = ""; return }
             let info = await Task.detached { ImageProcessor().inspectImage(at: target) }.value
+            guard !Task.isCancelled else { return }
             dimensionsLabel = info.width > 0 ? "\(info.width)×\(info.height)" : ""
         }
     }
@@ -160,6 +194,7 @@ struct ImageLightboxSheet: View {
     private func setZoom(_ value: CGFloat) {
         withAnimation(.spring(duration: 0.25, bounce: 0.0)) {
             zoom = value
+            pinchStartZoom = value
             if value <= 1.01 {
                 offset = .zero
                 dragStartOffset = .zero
@@ -252,6 +287,7 @@ struct ExportImageSheet: View {
             HStack {
                 Button("Cancel") { onDismiss() }
                     .keyboardShortcut(.escape, modifiers: [])
+                    .disabled(isExporting)
                 Spacer()
                 Button(isExporting ? "Exporting…" : "Save As…") {
                     runExport()
@@ -262,9 +298,11 @@ struct ExportImageSheet: View {
         }
         .padding(20)
         .frame(width: 480)
+        .interactiveDismissDisabled(isExporting)
         .task(id: sourceURL) {
             let u = sourceURL
             let info = await Task.detached { ImageProcessor().inspectImage(at: u) }.value
+            guard !Task.isCancelled else { return }
             originalWidth = info.width
             originalHeight = info.height
             if info.width > 0 {
@@ -300,8 +338,8 @@ struct ExportImageSheet: View {
         let fmt = format
         let q = quality
         let doResize = resizeEnabled
-        let w = max(64, targetWidth)
-        let h = max(64, targetHeight)
+        let w = min(8192, max(64, targetWidth))
+        let h = min(8192, max(64, targetHeight))
 
         Task.detached(priority: .userInitiated) {
             do {
@@ -326,7 +364,7 @@ struct ExportImageSheet: View {
     }
 }
 
-// MARK: - First-Run Zero-Tech-Knowledge Setup Wizard (for shared Macs without Ollama/Python/Homebrew)
+// MARK: - First-Run Zero-Tech-Knowledge Setup Wizard
 
 struct OnboardingSheet: View {
     @Environment(AppState.self) private var state
@@ -337,6 +375,10 @@ struct OnboardingSheet: View {
 
     private var recommendedStarter: GenerationModel {
         state.hardware.memoryGB >= 24 ? .flux3Klein : .flux2Klein4B
+    }
+
+    private var isBusy: Bool {
+        state.isInstallingEngine || state.isInstallingVideoEngine || state.downloadingModelKey != nil
     }
 
     var body: some View {
@@ -407,20 +449,12 @@ struct OnboardingSheet: View {
                 }
 
                 if !state.engineInstallLog.isEmpty {
-                    ScrollView {
-                        Text(state.engineInstallLog.joined(separator: "\n"))
-                            .font(.caption2.monospaced())
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .frame(height: 100)
-                    .padding(8)
-                    .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                    MonospaceLogBox(lines: state.engineInstallLog, height: 100)
                 }
             }
 
             HStack {
-                if state.isInstallingEngine || state.downloadingModelKey != nil {
+                if isBusy {
                     Button("Cancel Setup", role: .destructive) {
                         state.cancelModelDownload()
                     }
@@ -437,19 +471,24 @@ struct OnboardingSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
-                    Button(state.isInstallingEngine ? "Setting Up…" : "Set Up Everything Automatically") {
+                    Button(isBusy ? "Setting Up…" : "Set Up Everything Automatically") {
                         state.runFullAutomaticSetup(starterModel: starterModel, alsoDownloadUpscaler: alsoDownloadUpscaler)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(state.isInstallingEngine || state.downloadingModelKey != nil)
+                    .disabled(isBusy)
                 }
             }
         }
         .padding(24)
         .frame(width: 590)
+        .interactiveDismissDisabled(isBusy)
         .onAppear {
             starterModel = recommendedStarter
             alsoDownloadUpscaler = state.hardware.memoryGB >= 32
+            if state.setupStepIndex == 4 && !isBusy {
+                state.setupStepIndex = 0
+                state.setupStatusMessage = ""
+            }
         }
     }
 

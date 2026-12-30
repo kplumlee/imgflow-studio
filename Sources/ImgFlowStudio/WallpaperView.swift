@@ -10,6 +10,14 @@ struct WallpaperView: View {
 
     var body: some View {
         @Bindable var s = state
+        let modelBinding = Binding<GenerationModel>(
+            get: { s.wpModel },
+            set: { newM in
+                s.wpModel = newM
+                s.wpSteps = newM.defaultSteps
+            }
+        )
+
         HSplitView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -60,10 +68,9 @@ struct WallpaperView: View {
                             ForEach(WallpaperPhaseCount.allCases) { c in Text(c.displayName).tag(c) }
                         }
 
-                        Picker("Model", selection: $s.wpModel) {
+                        Picker("Model", selection: modelBinding) {
                             ForEach(editableModels) { m in Text(m.displayName).tag(m) }
                         }
-                        .onChange(of: s.wpModel) { _, newM in s.wpSteps = newM.defaultSteps }
 
                         HStack {
                             Picker("Quant", selection: $s.wpQuantize) {
@@ -71,6 +78,26 @@ struct WallpaperView: View {
                             }
                             Text("Steps: \(s.wpSteps)").monospacedDigit()
                             Stepper("", value: $s.wpSteps, in: 4...32).labelsHidden()
+                        }
+
+                        HStack {
+                            Text("Seed")
+                            TextField("Random", text: $s.wpSeedText)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 110)
+                                .onChange(of: s.wpSeedText) { _, val in
+                                    let filtered = val.filter(\.isNumber)
+                                    if filtered != val { s.wpSeedText = filtered }
+                                }
+                            Spacer()
+                            if s.wpUseSeedVR2 {
+                                Picker("Upscaler", selection: $s.wpUpscalerModel) {
+                                    ForEach(UpscalerModel.allCases) { u in
+                                        Text(u == .seedvr2_7b ? "SeedVR2-7B" : "SeedVR2-3B").tag(u)
+                                    }
+                                }
+                                .frame(width: 170)
+                            }
                         }
 
                         Toggle("Diffusion-Upscale Every Frame with SeedVR2", isOn: $s.wpUseSeedVR2)
@@ -92,10 +119,12 @@ struct WallpaperView: View {
                     .padding(12)
                     .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
 
+                    EngineSetupWarningBanner()
+
                     Button {
                         state.enqueueWallpaper()
                     } label: {
-                        Label("Build Native 24H Dynamic .heic", systemImage: "sun.and.horizon.fill")
+                        Label("Build Native 24H Dynamic Wallpaper", systemImage: "sun.and.horizon.fill")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
                     }
@@ -103,8 +132,8 @@ struct WallpaperView: View {
                     .controlSize(.large)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(
-                        s.wpSceneName.trimmingCharacters(in: .whitespaces).isEmpty ||
-                        s.wpBaseDescription.trimmingCharacters(in: .whitespaces).isEmpty ||
+                        s.wpSceneName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                        s.wpBaseDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                         !s.engineLocation.isReady
                     )
 
@@ -118,6 +147,8 @@ struct WallpaperView: View {
             .frame(minWidth: 400, idealWidth: 440, maxWidth: 500)
 
             VStack(spacing: 14) {
+                ActiveJobProgressBar()
+
                 if let heic = state.latestWallpaperHEIC {
                     Text(heic.lastPathComponent)
                         .font(.headline)
@@ -130,7 +161,7 @@ struct WallpaperView: View {
                         Button("Zoom Stills") {
                             state.openLightbox(urls: state.latestWallpaperStills.isEmpty ? [heic] : state.latestWallpaperStills)
                         }
-                        Button("Reveal .heic in Finder") { state.revealInFinder(heic) }
+                        Button("Reveal in Finder") { state.revealInFinder(heic) }
                     }
 
                     if !state.latestWallpaperStills.isEmpty {
@@ -158,7 +189,7 @@ struct WallpaperView: View {
                     ContentUnavailableView(
                         "Native macOS 24-Hour Dynamic Wallpapers",
                         systemImage: "sun.and.horizon",
-                        description: Text("Generates pixel-aligned Dawn, Day, Sunset, and Night frames, diffusion-upscales to \(s.wpTargetWidth)×\(s.wpTargetHeight), and packs a native apple_desktop:h24 .heic file — zero background app required.")
+                        description: Text("Generates pixel-aligned Dawn, Day, Sunset, and Night frames, diffusion-upscales to \(s.wpTargetWidth)×\(s.wpTargetHeight), and packs a native macOS Dynamic HEIC wallpaper that shifts automatically all day with zero background app.")
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

@@ -9,13 +9,21 @@ public struct CachedModelStatus: Identifiable, Sendable {
     public let categoryTag: String
     public let recommendedMinRAMGB: Int
     public let isInstalled: Bool
+    public let isVideoModel: Bool
     public let sizeBytes: Int64
     public let cachePath: URL?
+    public let sharesCacheWithOtherVariant: Bool
 
     public var formattedSize: String {
         guard sizeBytes > 0 else { return "Not downloaded" }
         return ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
     }
+}
+
+public struct CacheScanSummary: Sendable {
+    public let models: [CachedModelStatus]
+    public let totalCacheBytes: Int64
+    public let freeDiskBytes: Int64?
 }
 
 public struct ModelStore: Sendable {
@@ -24,9 +32,6 @@ public struct ModelStore: Sendable {
 
     public init() {}
 
-    /// Picks the best default HF model cache directory on this Mac:
-    /// 1. `/Volumes/4TB/Models/huggingface` if mounted and present
-    /// 2. `~/Library/Application Support/ImgFlow Studio/Models` (self-contained default for shared Macs)
     public static func defaultCacheDirectory() -> URL {
         let external = URL(fileURLWithPath: "/Volumes/4TB/Models/huggingface", isDirectory: true)
         if FileManager.default.fileExists(atPath: external.path) {
@@ -36,7 +41,8 @@ public struct ModelStore: Sendable {
         return appSupport.appendingPathComponent("ImgFlow Studio/Models", isDirectory: true)
     }
 
-    public func scanInstalledModels(in cacheRoot: URL) -> [CachedModelStatus] {
+    /// Single-pass cache scan that sizes each HF hub directory once and returns models, total size, and free space.
+    public func scanCache(in cacheRoot: URL) -> CacheScanSummary {
         let hubDir = cacheRoot.appendingPathComponent("hub", isDirectory: true)
         let entries = (try? FileManager.default.contentsOfDirectory(
             at: hubDir,
@@ -44,14 +50,32 @@ public struct ModelStore: Sendable {
             options: [.skipsHiddenFiles]
         )) ?? []
 
+        // Compute each hub directory's size once.
+        var dirSizes: [URL: Int64] = [:]
+        var totalBytes: Int64 = 0
+        for entry in entries {
+            let sz = directorySize(entry)
+            dirSizes[entry] = sz
+            totalBytes += sz
+        }
+
+        func bestMatch(for tokens: [String], excluding: [String] = []) -> (url: URL?, totalBytes: Int64) {
+            let matched = entries.filter { dir in
+                let lower = dir.lastPathComponent.lowercased()
+                let hitsToken = tokens.contains { lower.contains($0.lowercased()) }
+                let hitsExcl = excluding.contains { lower.contains($0.lowercased()) }
+                return hitsToken && !hitsExcl
+            }
+            let sum = matched.reduce(Int64(0)) { $0 + (dirSizes[$1] ?? 0) }
+            let largest = matched.max { (dirSizes[$0] ?? 0) < (dirSizes[$1] ?? 0) }
+            return (largest, sum)
+        }
+
         var results: [CachedModelStatus] = []
 
         for model in GenerationModel.allCases {
-            let match = entries.first { dir in
-                let lower = dir.lastPathComponent.lowercased()
-                return model.cacheMatchTokens.contains { lower.contains($0.lowercased()) }
-            }
-            let bytes = match.map { directorySize($0) } ?? 0
+            let exclude = model == .qwenImage21 ? ["turbo"] : []
+            let match = bestMatch(for: model.cacheMatchTokens, excluding: exclude)
             results.append(CachedModelStatus(
                 id: "gen:\(model.rawValue)",
                 modelKey: model.rawValue,
@@ -59,33 +83,22 @@ public struct ModelStore: Sendable {
                 subtitle: model.summary,
                 categoryTag: model.categoryTag,
                 recommendedMinRAMGB: model.recommendedMinRAMGB,
-                isInstalled: bytes > 100_000_000,
-                sizeBytes: bytes,
-                cachePath: match
+                isInstalled: match.totalBytes > 100_000_000,
+                isVideoModel: false,
+                sizeBytes: match.totalBytes,
+                cachePath: match.totalBytes > 100_000_000 ? match.url : nil,
+                sharesCacheWithOtherVariant: false
             ))
         }
 
+        // SeedVR2-7B and SeedVR2-3B share `models--numz--SeedVR2_comfyUI`. Check exact regular filenames (not commit SHA dirs).
+        let seedDir = entries.first { $0.lastPathComponent.lowercased().contains("seedvr2_comfyui") }
+        let has7B = seedDir.map { containsRegularFile(matching: "seedvr2_ema_7b", in: $0) } ?? false
+        let has3B = seedDir.map { containsRegularFile(matching: "seedvr2_ema_3b", in: $0) } ?? false
+        let seedSize = seedDir.flatMap { dirSizes[$0] } ?? 0
+
         for up in UpscalerModel.allCases {
-            let match = entries.first { dir in
-                let lower = dir.lastPathComponent.lowercased()
-                return up.cacheMatchTokens.contains { lower.contains($0.lowercased()) }
-            }
-            let (isPresent, bytes): (Bool, Int64)
-            if let match {
-                let marker = up == .seedvr2_7b ? "7b" : "3b"
-                let hasVariant = containsFilenameToken(marker, in: match)
-                if hasVariant {
-                    let sz = directorySize(match)
-                    isPresent = sz > 100_000_000
-                    bytes = sz
-                } else {
-                    isPresent = false
-                    bytes = 0
-                }
-            } else {
-                isPresent = false
-                bytes = 0
-            }
+            let variantPresent = (up == .seedvr2_7b ? has7B : has3B) && seedSize > 100_000_000
             results.append(CachedModelStatus(
                 id: "up:\(up.rawValue)",
                 modelKey: up.rawValue,
@@ -93,27 +106,51 @@ public struct ModelStore: Sendable {
                 subtitle: "Diffusion super-resolution & fine-texture restoration upscaler.",
                 categoryTag: "Upscaler",
                 recommendedMinRAMGB: up.recommendedMinRAMGB,
-                isInstalled: isPresent,
-                sizeBytes: bytes,
-                cachePath: isPresent ? match : nil
+                isInstalled: variantPresent,
+                isVideoModel: false,
+                sizeBytes: variantPresent ? seedSize : 0,
+                cachePath: variantPresent ? seedDir : nil,
+                sharesCacheWithOtherVariant: variantPresent && has7B && has3B
             ))
         }
 
-        return results
+        for vid in VideoModel.allCases {
+            let match = bestMatch(for: vid.cacheMatchTokens)
+            results.append(CachedModelStatus(
+                id: "vid:\(vid.rawValue)",
+                modelKey: vid.rawValue,
+                name: vid.displayName,
+                subtitle: vid.summary,
+                categoryTag: "Video · \(vid.categoryTag)",
+                recommendedMinRAMGB: vid.recommendedMinRAMGB,
+                isInstalled: match.totalBytes > 100_000_000,
+                isVideoModel: true,
+                sizeBytes: match.totalBytes,
+                cachePath: match.totalBytes > 100_000_000 ? match.url : nil,
+                sharesCacheWithOtherVariant: false
+            ))
+        }
+
+        return CacheScanSummary(
+            models: results,
+            totalCacheBytes: totalBytes,
+            freeDiskBytes: freeDiskSpaceBytes(at: cacheRoot)
+        )
     }
 
-    /// Safely deletes a cached model directory inside `cacheRoot/hub` to reclaim disk space.
+    public func scanInstalledModels(in cacheRoot: URL) -> [CachedModelStatus] {
+        scanCache(in: cacheRoot).models
+    }
+
+    /// Safely deletes a cached model directory inside `cacheRoot/hub` after resolving symlinks.
     public func deleteCachedModel(at modelDir: URL, inside cacheRoot: URL) throws {
-        let canonicalRoot = cacheRoot.appendingPathComponent("hub", isDirectory: true).standardizedFileURL.path
-        let canonicalTarget = modelDir.standardizedFileURL.path
+        let canonicalRoot = cacheRoot.appendingPathComponent("hub", isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalTarget = modelDir.resolvingSymlinksInPath().standardizedFileURL.path
         guard canonicalTarget.hasPrefix(canonicalRoot + "/"), canonicalTarget != canonicalRoot else {
             throw NSError(domain: "ImgFlowModelStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Refused to delete path outside Hugging Face hub cache."])
         }
         try FileManager.default.removeItem(at: modelDir)
-    }
-
-    public func totalCacheSize(in cacheRoot: URL) -> Int64 {
-        directorySize(cacheRoot)
     }
 
     public func freeDiskSpaceBytes(at url: URL) -> Int64? {
@@ -121,15 +158,18 @@ public struct ModelStore: Sendable {
         return vals?.volumeAvailableCapacityForImportantUsage
     }
 
-    private func containsFilenameToken(_ token: String, in url: URL) -> Bool {
+    private func containsRegularFile(matching substring: String, in url: URL) -> Bool {
         let fm = FileManager.default
         let snapshots = url.appendingPathComponent("snapshots", isDirectory: true)
-        guard let enumerator = fm.enumerator(at: snapshots, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
-            return false
-        }
-        let needle = token.lowercased()
+        guard let enumerator = fm.enumerator(
+            at: snapshots,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return false }
+        let needle = substring.lowercased()
         for case let fileURL as URL in enumerator {
-            if fileURL.lastPathComponent.lowercased().contains(needle) {
+            let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if !isDir && fileURL.lastPathComponent.lowercased().contains(needle) {
                 return true
             }
         }

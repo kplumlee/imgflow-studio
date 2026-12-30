@@ -13,14 +13,21 @@ struct UpscaleView: View {
                         .font(.title2.bold())
 
                     StudioSectionCard(title: "Source Image") {
-                        ImageFileDropZone(
-                            title: s.upscaleInputURL?.lastPathComponent ?? "Drop or Choose Image to Upscale",
-                            subtitle: "Restores fine texture & detail using SeedVR2-7B / 3B diffusion",
-                            allowMultiple: false
-                        ) { urls in
-                            if let first = urls.first {
-                                s.upscaleInputURL = first
+                        if let src = s.upscaleInputURL {
+                            ConditioningImageRow(labelPrefix: "", url: src) {
+                                s.upscaleInputURL = nil
                                 s.latestUpscaledURL = nil
+                            }
+                        } else {
+                            ImageFileDropZone(
+                                title: "Drop or Choose Image to Upscale",
+                                subtitle: "Restores fine texture & detail using SeedVR2-7B / 3B diffusion",
+                                allowMultiple: false
+                            ) { urls in
+                                if let first = urls.first {
+                                    s.upscaleInputURL = first
+                                    s.latestUpscaledURL = nil
+                                }
                             }
                         }
                     }
@@ -76,10 +83,12 @@ struct UpscaleView: View {
                         }
                     }
 
+                    EngineSetupWarningBanner()
+
                     Button {
                         state.enqueueUpscale()
                     } label: {
-                        Label("Upscale with \(s.upscaleModel.rawValue.uppercased())", systemImage: "arrow.up.left.and.arrow.down.right")
+                        Label("Upscale with \(s.upscaleModel == .seedvr2_7b ? "SeedVR2-7B" : "SeedVR2-3B")", systemImage: "arrow.up.left.and.arrow.down.right")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
                     }
@@ -103,6 +112,8 @@ struct UpscaleView: View {
             .frame(minWidth: 390, idealWidth: 430, maxWidth: 490)
 
             VStack(spacing: 12) {
+                ActiveJobProgressBar()
+
                 if let before = state.upscaleInputURL, let after = state.latestUpscaledURL {
                     BeforeAfterSlider(beforeURL: before, afterURL: after)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -110,11 +121,16 @@ struct UpscaleView: View {
                         Text(after.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
                         Button("Zoom") { state.openLightbox(urls: [after, before], startAt: 0) }
-                        Button("Remove BG") { state.removeBackground(from: after) }
                         Button("Export…") { state.exportSheetURL = after }
-                        Button("Copy") { state.copyImageToClipboard(after) }
                         Button("Set Desktop") { state.applyDesktop(after) }
-                        Button("Finder") { state.revealInFinder(after) }
+                        Menu("More") {
+                            Button("Animate in Video Studio") { state.sendToVideo(after) }
+                            Button("Remove Background (Apple Vision)") { state.removeBackground(from: after) }
+                            Divider()
+                            Button("Copy Image") { state.copyImageToClipboard(after) }
+                            Button("Reveal in Finder") { state.revealInFinder(after) }
+                        }
+                        .frame(width: 72)
                     }
                     .controlSize(.small)
                 } else if let input = state.upscaleInputURL {

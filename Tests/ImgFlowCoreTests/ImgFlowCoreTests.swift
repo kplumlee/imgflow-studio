@@ -17,7 +17,7 @@ import UniformTypeIdentifiers
     #expect(s2.height > s2.width)
 }
 
-@Test func flux3NeverReceivesUnsupportedFlags() async {
+@Test func flux3NeverReceivesUnsupportedFlags() {
     let runner = EngineRunner()
     let outDir = FileManager.default.temporaryDirectory
     let initImg = outDir.appendingPathComponent("init.png")
@@ -43,7 +43,7 @@ import UniformTypeIdentifiers
         outputDirectory: outDir
     )
 
-    let args = await runner.buildGenerateArguments(
+    let args = runner.buildGenerateArguments(
         request: req,
         width: 1344,
         height: 768,
@@ -69,7 +69,7 @@ import UniformTypeIdentifiers
     #expect(args.contains("--stepwise-image-output-dir"))
 }
 
-@Test func qwen21AndKrea2ReceiveExactSupportedFlags() async {
+@Test func qwen21AndKrea2ReceiveExactSupportedFlags() {
     let runner = EngineRunner()
     let outDir = FileManager.default.temporaryDirectory
     let initImg = outDir.appendingPathComponent("ref.png")
@@ -85,7 +85,7 @@ import UniformTypeIdentifiers
         initImageStrength: 0.7,
         outputDirectory: outDir
     )
-    let qwenArgs = await runner.buildGenerateArguments(
+    let qwenArgs = runner.buildGenerateArguments(
         request: qwenReq,
         width: 1024,
         height: 1024,
@@ -107,7 +107,7 @@ import UniformTypeIdentifiers
         lowRAM: true,
         outputDirectory: outDir
     )
-    let kreaArgs = await runner.buildGenerateArguments(
+    let kreaArgs = runner.buildGenerateArguments(
         request: kreaReq,
         width: 1024,
         height: 1024,
@@ -120,7 +120,7 @@ import UniformTypeIdentifiers
     #expect(kreaArgs.contains("--vae-tiling"))
 }
 
-@Test func editArgumentsFilterCapabilities() async {
+@Test func editArgumentsFilterCapabilities() {
     let runner = EngineRunner()
     let tmp = FileManager.default.temporaryDirectory
     let ref1 = tmp.appendingPathComponent("a.png")
@@ -133,7 +133,7 @@ import UniformTypeIdentifiers
         guidance: 4.0,
         outputDirectory: tmp
     )
-    let fluxArgs = await runner.buildEditArguments(
+    let fluxArgs = runner.buildEditArguments(
         request: fluxEdit,
         width: 1344,
         height: 768,
@@ -152,7 +152,7 @@ import UniformTypeIdentifiers
         guidance: 4.0,
         outputDirectory: tmp
     )
-    let qwenArgs = await runner.buildEditArguments(
+    let qwenArgs = runner.buildEditArguments(
         request: qwenEdit,
         width: 1024,
         height: 1024,
@@ -294,7 +294,7 @@ import UniformTypeIdentifiers
 @Test func modelDownloadScriptTargetsExactWeights() {
     let fluxScript = EngineRunner.buildModelDownloadScript(modelKey: "flux3-image-klein", quantize: .q8)
     #expect(fluxScript.contains("PrequantizedResolution.weights_root"))
-    #expect(fluxScript.contains("flux3-image-klein"))
+    #expect(fluxScript.contains("sys.argv[1]"))
     #expect(fluxScript.contains("quantize=8"))
 
     let seed7b = EngineRunner.buildModelDownloadScript(modelKey: "seedvr2-7b", quantize: .q8)
@@ -329,4 +329,140 @@ import UniformTypeIdentifiers
     let s3b = scanned.first { $0.modelKey == "seedvr2-3b" }
     #expect(s3b?.isInstalled == false)
     #expect(s3b?.cachePath == nil)
+}
+
+@Test func videoFrameAndDimensionAlignment() {
+    // LTX-2 requires 8n+1 frames and multiples of 64 for two-stage pipelines
+    let ltxF = VideoModel.ltx2Distilled.alignedFrameCount(100)
+    #expect((ltxF - 1) % 8 == 0)
+    let ltxD = VideoModel.ltx2Distilled.alignedDimensions(width: 750, height: 500)
+    #expect(ltxD.width % 64 == 0 && ltxD.height % 64 == 0)
+
+    // Wan 2.2 requires 4n+1 frames and multiples of 16
+    let wanF = VideoModel.wan22TI2V5B.alignedFrameCount(80)
+    #expect((wanF - 1) % 4 == 0)
+    let wanD = VideoModel.wan22TI2V5B.alignedDimensions(width: 1280, height: 704)
+    #expect(wanD.width == 1280 && wanD.height == 704)
+}
+
+@Test func ltx2AndWan2CLIArgumentsMatchRealBinaries() {
+    let vr = VideoRunner()
+    let tmp = FileManager.default.temporaryDirectory
+    let startImg = tmp.appendingPathComponent("start.png")
+    let endImg = tmp.appendingPathComponent("end.png")
+
+    let ltxReq = VideoRequest(
+        prompt: "Ocean storm waves",
+        negativePrompt: "ignored in distilled",
+        model: .ltx2Distilled,
+        ltxPipeline: .distilled,
+        width: 768,
+        height: 512,
+        numFrames: 97,
+        fps: 24,
+        enableAudio: true,
+        enhancePrompt: true,
+        startImage: startImg,
+        endImage: endImg,
+        outputDirectory: tmp
+    )
+    let ltxArgs = vr.buildLTX2Arguments(request: ltxReq, seed: 42, outputPath: tmp.appendingPathComponent("out.mp4"))
+    #expect(ltxArgs.contains("--pipeline") && ltxArgs.contains("distilled"))
+    #expect(ltxArgs.contains("--audio"))
+    #expect(ltxArgs.contains("--enhance-prompt"))
+    #expect(ltxArgs.contains("--image") && ltxArgs.contains(startImg.path))
+    #expect(ltxArgs.contains("--end-image") && ltxArgs.contains(endImg.path))
+    #expect(!ltxArgs.contains("--negative-prompt"))
+
+    let wanReq = VideoRequest(
+        prompt: "Kyoto lantern alley in rain",
+        negativePrompt: "blurry, jitter",
+        model: .wan22TI2V5B,
+        wanScheduler: .dpmpp,
+        width: 1280,
+        height: 704,
+        numFrames: 81,
+        steps: 40,
+        cfgScale: 5.0,
+        startImage: startImg,
+        trimFirstFrames: 1,
+        outputDirectory: tmp
+    )
+    let wanDir = tmp.appendingPathComponent("wan_snapshot", isDirectory: true)
+    let wanArgs = vr.buildWan2Arguments(request: wanReq, modelDir: wanDir, seed: 99, outputPath: tmp.appendingPathComponent("wan.mp4"))
+    #expect(wanArgs.contains("--model-dir") && wanArgs.contains(wanDir.path))
+    #expect(wanArgs.contains("--scheduler") && wanArgs.contains("dpm++"))
+    #expect(wanArgs.contains("--negative-prompt"))
+    #expect(wanArgs.contains("--trim-first-frames") && wanArgs.contains("1"))
+    #expect(wanArgs.contains("--image") && wanArgs.contains(startImg.path))
+}
+
+@Test func videoEngineHealthCheckOnInstalledHost() async throws {
+    if VideoRunner.locateVideoEngine().isReady {
+        #expect(VideoRunner.locateVideoPython() != nil)
+        let vr = VideoRunner()
+        try await vr.verifyVideoEngineHealth()
+    }
+}
+
+@Test func uvSpaceSafeTrampolineParserExtractsRealPython() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("imgflow_shebang_\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let trampoline = """
+    #!/bin/sh
+    '''exec' '/Users/demo/Library/Application Support/ImgFlow Studio/engine/tools/mflux/bin/python' "$0" "$@"
+    ' '''
+    import sys
+    """
+    try trampoline.write(to: tmp, atomically: true, encoding: .utf8)
+    let parsed = StreamingProcessRunner.parsePythonFromWrapperScript(at: tmp)
+    #expect(parsed?.path == "/Users/demo/Library/Application Support/ImgFlow Studio/engine/tools/mflux/bin/python")
+    #expect(parsed?.path != "/bin/sh")
+}
+
+@Test func qwen21VsTurboMetadataAndSeedVR2CommitSHAGuard() throws {
+    #expect(GenerationModel.fromMetadataString("Qwen/Qwen-Image-2.1-Turbo") == .qwenImage21Turbo)
+    #expect(GenerationModel.fromMetadataString("qwen-image-2.1-turbo") == .qwenImage21Turbo)
+    #expect(GenerationModel.fromMetadataString("Qwen/Qwen-Image-2.1") == .qwenImage21)
+
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("imgflow_sha_\(UUID().uuidString)", isDirectory: true)
+    // Commit SHA intentionally contains "3b" to prove we never false-positive on directory names.
+    let snap = tmp.appendingPathComponent("hub/models--numz--SeedVR2_comfyUI/snapshots/deadbeef3b001122", isDirectory: true)
+    try fm.createDirectory(at: snap, withIntermediateDirectories: true)
+    try Data("stub".utf8).write(to: snap.appendingPathComponent("seedvr2_ema_7b_fp16.safetensors"))
+    defer { try? fm.removeItem(at: tmp) }
+
+    let store = ModelStore()
+    let summary = store.scanCache(in: tmp)
+    let s3b = summary.models.first { $0.modelKey == "seedvr2-3b" }
+    #expect(s3b?.isInstalled == false)
+}
+
+@Test func imageProcessorRejectsInvalidDimensions() {
+    let proc = ImageProcessor()
+    let dummy = FileManager.default.temporaryDirectory.appendingPathComponent("missing.png")
+    #expect(throws: Error.self) {
+        try proc.resizeAndExport(source: dummy, destination: dummy, targetWidth: 0, targetHeight: 100, format: .png)
+    }
+}
+
+@Test func streamingProcessRunnerDrainsTailWithoutTrailingNewline() async throws {
+    final class Box: @unchecked Sendable {
+        let lock = NSLock()
+        var lines: [String] = []
+        var progress: Double = 0
+        func addLine(_ l: String) { lock.lock(); lines.append(l); lock.unlock() }
+        func setProg(_ p: Double) { lock.lock(); progress = p; lock.unlock() }
+    }
+    let box = Box()
+    try await StreamingProcessRunner.run(
+        executable: URL(fileURLWithPath: "/bin/sh"),
+        arguments: ["-c", #"printf '50%%|███| 8/16 [00:01<00:01]\nRESOLVED_SNAPSHOT_DIR=/tmp/ok'"#],
+        environment: ProcessInfo.processInfo.environment,
+        onLine: { box.addLine($0) },
+        onProgress: { box.setProg($0) }
+    )
+    #expect(box.progress == 0.5)
+    #expect(box.lines.contains("RESOLVED_SNAPSHOT_DIR=/tmp/ok"))
 }

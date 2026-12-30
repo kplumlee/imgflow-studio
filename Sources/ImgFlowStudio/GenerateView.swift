@@ -10,8 +10,29 @@ struct GenerateView: View {
     @State private var showSavePresetPopover = false
     @State private var newPresetName = ""
 
+    private var actualOutputSizeLabel: String {
+        let dims: (Int, Int)
+        if state.genPreset == .custom {
+            dims = state.genUseSeedVR2
+                ? (min(8192, max(256, state.genCustomWidth)), min(8192, max(256, state.genCustomHeight)))
+                : AspectPreset.alignedBaseSize(targetWidth: state.genCustomWidth, targetHeight: state.genCustomHeight)
+        } else {
+            dims = state.genUseSeedVR2 ? state.genPreset.targetUpscaledSize : state.genPreset.baseGenerationSize
+        }
+        return "Output \(dims.0)×\(dims.1)"
+    }
+
     var body: some View {
         @Bindable var s = state
+        let modelBinding = Binding<GenerationModel>(
+            get: { s.genModel },
+            set: { newModel in
+                s.genModel = newModel
+                s.genSteps = newModel.defaultSteps
+                s.genGuidance = newModel.defaultGuidance
+            }
+        )
+
         HSplitView {
             // Left: Controls
             ScrollView {
@@ -64,7 +85,7 @@ struct GenerateView: View {
                                         showSavePresetPopover = false
                                     }
                                     .buttonStyle(.borderedProminent)
-                                    .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
+                                    .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 }
                             }
                             .padding(14)
@@ -79,7 +100,6 @@ struct GenerateView: View {
                             .padding(8)
                             .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
 
-                        // One-click Style Modifiers
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 ForEach(PromptStyleModifier.curated) { mod in
@@ -112,14 +132,10 @@ struct GenerateView: View {
                         title: "Model & Quality",
                         trailingBadge: state.isModelInstalled(s.genModel) ? "Cached Locally" : "Downloads on First Run"
                     ) {
-                        Picker("Model", selection: $s.genModel) {
+                        Picker("Model", selection: modelBinding) {
                             ForEach(GenerationModel.allCases) { m in
                                 Text("\(m.displayName)\(state.isModelInstalled(m) ? " ✓" : "")").tag(m)
                             }
-                        }
-                        .onChange(of: s.genModel) { _, newModel in
-                            s.genSteps = newModel.defaultSteps
-                            s.genGuidance = newModel.defaultGuidance
                         }
 
                         HStack(spacing: 6) {
@@ -166,7 +182,7 @@ struct GenerateView: View {
                         }
                     }
 
-                    StudioSectionCard(title: "Dimensions & Batch") {
+                    StudioSectionCard(title: "Dimensions & Batch", trailingBadge: actualOutputSizeLabel) {
                         Picker("Aspect Preset", selection: $s.genPreset) {
                             ForEach(AspectPreset.allCases) { p in
                                 Text(p.displayName).tag(p)
@@ -210,6 +226,10 @@ struct GenerateView: View {
                             TextField("Random", text: $s.genSeedText)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 112)
+                                .onChange(of: s.genSeedText) { _, val in
+                                    let filtered = val.filter(\.isNumber)
+                                    if filtered != val { s.genSeedText = filtered }
+                                }
                             Button {
                                 s.genSeedText = String(Int.random(in: 1000...999_999))
                             } label: {
@@ -222,25 +242,17 @@ struct GenerateView: View {
                         }
                     }
 
-                    // Optional Image-to-Image for models that support it
                     if s.genModel.supportsImg2Img {
                         StudioSectionCard(title: "Image-to-Image (Optional)") {
                             if let initImg = s.genInitImage {
-                                HStack(spacing: 10) {
-                                    AsyncDiskImage(url: initImg, contentMode: .fill, maxPixelSize: 200, enableDragOut: false)
-                                        .frame(width: 56, height: 42)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(initImg.lastPathComponent).font(.caption.weight(.medium)).lineLimit(1)
-                                        Text(String(format: "Strength: %.0f%%", s.genInitStrength * 100))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Button("Clear") { s.genInitImage = nil }
-                                        .controlSize(.small)
+                                ConditioningImageRow(
+                                    labelPrefix: "",
+                                    url: initImg,
+                                    strength: $s.genInitStrength,
+                                    range: 0.1...0.95
+                                ) {
+                                    s.genInitImage = nil
                                 }
-                                Slider(value: $s.genInitStrength, in: 0.1...0.95, step: 0.05)
                             } else {
                                 ImageFileDropZone(
                                     title: "Drop Init Image (Img2Img)",
@@ -336,20 +348,7 @@ struct GenerateView: View {
                     .padding(12)
                     .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
 
-                    if !s.engineLocation.isReady {
-                        HStack {
-                            Image(systemName: "arrow.down.circle.fill").foregroundStyle(.orange)
-                            Text("MLX Engine not set up yet.")
-                                .font(.caption.weight(.medium))
-                            Spacer()
-                            Button("Run 1-Click Setup…") {
-                                state.showOnboarding = true
-                            }
-                            .controlSize(.small)
-                        }
-                        .padding(10)
-                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                    }
+                    EngineSetupWarningBanner()
 
                     Button {
                         state.enqueueGenerate()
@@ -369,32 +368,10 @@ struct GenerateView: View {
 
             // Right: Live Preview Canvas
             VStack(spacing: 12) {
-                if let active = state.activeJob, case .running(let stage, let prog) = active.status {
-                    HStack(spacing: 12) {
-                        ProgressView(value: prog)
-                            .frame(maxWidth: .infinity)
-                        Text("\(stage) — \(Int(prog * 100))%")
-                            .font(.caption.monospacedDigit())
-                        Button("Cancel") { state.cancelActiveJob() }
-                            .controlSize(.small)
-                    }
-                    .padding(10)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
-                }
+                ActiveJobProgressBar()
 
                 if let liveStep = state.liveStepPreviewURL, state.activeJob != nil {
-                    ZStack(alignment: .topLeading) {
-                        AsyncDiskImage(url: liveStep, contentMode: .fit, enableDragOut: false)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 12))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                        Label("Live Step Preview", systemImage: "waveform.path.ecg")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(12)
-                    }
+                    LiveStepPreviewPane(url: liveStep, label: "Live Step Preview")
                 } else if !state.latestGeneratedURLs.isEmpty {
                     let safeIdx = min(selectedPreviewIndex, state.latestGeneratedURLs.count - 1)
                     let currentURL = state.latestGeneratedURLs[safeIdx]
@@ -435,12 +412,18 @@ struct GenerateView: View {
                             .lineLimit(1)
                         Spacer()
                         Button("Zoom") { state.openLightbox(urls: state.latestGeneratedURLs, startAt: safeIdx) }
-                        Button("Remove BG") { state.removeBackground(from: currentURL) }
                         Button("Edit") { state.sendToEdit(currentURL) }
-                        Button("Upscale") { state.sendToUpscale(currentURL) }
+                        Button("Animate") { state.sendToVideo(currentURL) }
                         Button("Export…") { state.exportSheetURL = currentURL }
-                        Button("Copy") { state.copyImageToClipboard(currentURL) }
-                        Button("Finder") { state.revealInFinder(currentURL) }
+                        Menu("More") {
+                            Button("Remove Background (Apple Vision)") { state.removeBackground(from: currentURL) }
+                            Button("Send to Upscale") { state.sendToUpscale(currentURL) }
+                            Button("Set as Desktop Wallpaper") { state.applyDesktop(currentURL) }
+                            Divider()
+                            Button("Copy Image") { state.copyImageToClipboard(currentURL) }
+                            Button("Reveal in Finder") { state.revealInFinder(currentURL) }
+                        }
+                        .frame(width: 72)
                     }
                     .controlSize(.small)
                 } else {
@@ -451,33 +434,16 @@ struct GenerateView: View {
                             description: Text("Write any prompt, pick a Starter Recipe, or stack Style Modifiers — then press ⌘↩ to generate locally on \(state.hardware.summaryLabel).")
                         )
 
-                        // Quick clickable starter cards
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 10)], spacing: 10) {
                             ForEach(StarterRecipe.curated.prefix(4)) { recipe in
-                                Button {
+                                StarterRecipeCard(
+                                    category: recipe.category,
+                                    modelLabel: recipe.model.shortName,
+                                    title: recipe.title,
+                                    prompt: recipe.prompt
+                                ) {
                                     state.applyStarterRecipe(recipe)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
-                                            MetricPill(text: recipe.category, tint: .accentColor)
-                                            Spacer()
-                                            Text(recipe.model.shortName)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Text(recipe.title)
-                                            .font(.callout.weight(.semibold))
-                                            .lineLimit(1)
-                                        Text(recipe.prompt)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                    }
-                                    .padding(10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                         .frame(maxWidth: 660)
@@ -486,6 +452,9 @@ struct GenerateView: View {
                 }
             }
             .padding(18)
+        }
+        .onChange(of: state.latestGeneratedURLs) { _, _ in
+            selectedPreviewIndex = 0
         }
     }
 }

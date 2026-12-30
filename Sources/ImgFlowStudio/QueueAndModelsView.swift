@@ -21,6 +21,7 @@ struct QueueAndModelsView: View {
                     }
                     Button("Clear Completed") { state.clearFinishedJobs() }
                         .controlSize(.small)
+                        .disabled(!state.hasFinishedJobs)
                 }
 
                 if let ext = state.externalMFluxWarning {
@@ -44,7 +45,7 @@ struct QueueAndModelsView: View {
                 }
 
                 if state.jobs.isEmpty {
-                    Text("No jobs yet. Start a Generate, Edit, Upscale, or 24H Wallpaper job from the sidebar.")
+                    Text("No jobs yet. Start a Generate, Edit, Upscale, 24H Wallpaper, or Video Studio job from the sidebar.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .padding(14)
@@ -57,7 +58,14 @@ struct QueueAndModelsView: View {
                                 job: job,
                                 onRemove: { state.removeQueuedJob(id: job.id) },
                                 onReveal: { state.revealInFinder($0) },
-                                onInspect: { state.openLightbox(urls: $0) }
+                                onInspect: { urls in
+                                    if case .video = job.kind, let first = urls.first {
+                                        state.latestVideoURL = first
+                                        state.selectedTab = .video
+                                    } else {
+                                        state.openLightbox(urls: urls)
+                                    }
+                                }
                             )
                         }
                     }
@@ -66,7 +74,7 @@ struct QueueAndModelsView: View {
                 Divider()
 
                 // MARK: - Hardware, Engine & Runtime Settings
-                Text("MLX Engine, Hardware & Storage")
+                Text("MLX Engines, Hardware & Storage")
                     .font(.title2.bold())
 
                 StudioSectionCard(title: "Apple Silicon Runtime & Performance") {
@@ -96,7 +104,29 @@ struct QueueAndModelsView: View {
                             state.installOrUpdateEngine()
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(state.isInstallingEngine)
+                        .disabled(state.isInstallingEngine || state.isInstallingVideoEngine || state.downloadingModelKey != nil)
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Circle()
+                            .fill(state.videoEngineLocation.isReady ? Color.green : Color.orange)
+                            .frame(width: 10, height: 10)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(state.videoEngineLocation.displayLabel)
+                                .font(.callout.weight(.semibold))
+                            Text("LTX-2 (Synced Audio + Video) & Wan 2.2 (Cinema T2V / I2V)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(state.isInstallingVideoEngine ? "Installing…" : (state.videoEngineLocation.isReady ? "Update Video Engine" : "Install Video Engine")) {
+                            showInstallLog = true
+                            state.installOrUpdateVideoEngine()
+                        }
+                        .controlSize(.regular)
+                        .disabled(state.isInstallingEngine || state.isInstallingVideoEngine || state.downloadingModelKey != nil)
                     }
 
                     Divider()
@@ -106,16 +136,12 @@ struct QueueAndModelsView: View {
                     Toggle("Play subtle completion chime when GPU jobs finish", isOn: $s.playCompletionSound)
                         .font(.callout)
 
-                    if showInstallLog || !state.engineInstallLog.isEmpty {
-                        ScrollView {
-                            Text(state.engineInstallLog.joined(separator: "\n"))
-                                .font(.caption2.monospaced())
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+                    if !state.engineInstallLog.isEmpty {
+                        DisclosureGroup("Install & Download Log", isExpanded: $showInstallLog) {
+                            MonospaceLogBox(lines: state.engineInstallLog, height: 110)
+                                .padding(.top, 4)
                         }
-                        .frame(height: 110)
-                        .padding(8)
-                        .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                        .font(.caption)
                     }
                 }
 
@@ -132,12 +158,22 @@ struct QueueAndModelsView: View {
                         state.wallpaperDirectory = newURL
                         state.refreshGallery()
                     }
+                    folderRow("24H Wallpaper Stills Folder", url: state.stillsDirectory) { newURL in
+                        state.stillsDirectory = newURL
+                    }
+                    folderRow("Generated Videos Folder", url: state.videoDirectory) { newURL in
+                        state.videoDirectory = newURL
+                        state.refreshGallery()
+                    }
 
                     Divider()
 
                     HStack {
                         SecureField("Optional Hugging Face Token (for gated models)", text: $s.hfTokenInput)
                             .textFieldStyle(.roundedBorder)
+                            .onChange(of: s.hfTokenInput) { _, _ in
+                                s.hfTokenSaved = false
+                            }
                         Button("Save to Keychain") {
                             state.saveHFToken()
                         }
@@ -148,7 +184,6 @@ struct QueueAndModelsView: View {
                     }
                 }
 
-                // MARK: - Saved Prompt Presets
                 if !state.savedPresets.isEmpty {
                     StudioSectionCard(title: "Saved Prompt Presets (\(state.savedPresets.count))") {
                         VStack(spacing: 8) {
@@ -177,10 +212,9 @@ struct QueueAndModelsView: View {
                     }
                 }
 
-                // MARK: - Model Manager
                 let cacheLabel = ByteCountFormatter.string(fromByteCount: state.totalCacheSizeBytes, countStyle: .file)
                 let freeLabel = state.freeDiskBytes.map { " · \(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)) free" } ?? ""
-                StudioSectionCard(title: "Model Manager (\(cacheLabel) cached\(freeLabel))") {
+                StudioSectionCard(title: "Model Manager (\(cacheLabel) cached\(freeLabel))", trailingBadge: "Image Downloads: \(state.genQuantize.shortLabel)") {
                     VStack(spacing: 10) {
                         ForEach(state.cachedModels) { m in
                             HStack(spacing: 10) {
@@ -227,17 +261,19 @@ struct QueueAndModelsView: View {
                                     .buttonStyle(.borderless)
                                     .help("Delete cached model files to free disk space")
                                 } else {
+                                    let engineOK = m.isVideoModel ? state.videoEngineLocation.isReady : state.engineLocation.isReady
                                     Button("Download") {
-                                        state.downloadModel(modelKey: m.modelKey, displayName: m.name)
+                                        showInstallLog = true
+                                        state.downloadModel(modelKey: m.modelKey, displayName: m.name, isVideo: m.isVideoModel)
                                     }
                                     .controlSize(.small)
-                                    .disabled(!state.engineLocation.isReady || state.downloadingModelKey != nil || state.isInstallingEngine)
+                                    .disabled(!engineOK || state.downloadingModelKey != nil || state.isInstallingEngine || state.isInstallingVideoEngine)
                                 }
                             }
                             .padding(.vertical, 3)
                         }
                     }
-                    Text("Models download automatically to your Model Cache folder the first time you select them.")
+                    Text("Models download automatically to your Model Cache folder the first time you select them, or click Download above to pre-cache.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -245,7 +281,7 @@ struct QueueAndModelsView: View {
             .padding(20)
         }
         .confirmationDialog(
-            "Delete cached files for \(pendingDeleteModel?.name ?? "") (\(pendingDeleteModel?.formattedSize ?? ""))?",
+            deleteDialogTitle,
             isPresented: Binding(
                 get: { pendingDeleteModel != nil },
                 set: { if !$0 { pendingDeleteModel = nil } }
@@ -260,6 +296,14 @@ struct QueueAndModelsView: View {
             }
             Button("Cancel", role: .cancel) { pendingDeleteModel = nil }
         }
+    }
+
+    private var deleteDialogTitle: String {
+        guard let m = pendingDeleteModel else { return "" }
+        if m.sharesCacheWithOtherVariant {
+            return "Delete shared SeedVR2 cache folder (\(m.formattedSize))? This removes both SeedVR2-7B and SeedVR2-3B weights."
+        }
+        return "Delete cached files for \(m.name) (\(m.formattedSize))?"
     }
 
     private func folderRow(_ label: String, url: URL, onPick: @escaping (URL) -> Void) -> some View {
@@ -342,15 +386,7 @@ private struct JobRowCard: View {
             }
 
             if showLog {
-                ScrollView {
-                    Text(job.logTail.joined(separator: "\n"))
-                        .font(.caption2.monospaced())
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                }
-                .frame(height: 100)
-                .padding(6)
-                .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 6))
+                MonospaceLogBox(lines: job.logTail, height: 100)
             }
         }
         .padding(12)

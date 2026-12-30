@@ -7,7 +7,7 @@ struct GalleryView: View {
     @State private var sortOrder: GallerySortOrder = .newest
     @State private var searchText: String = ""
     @State private var tileSize: Double = 230
-    @State private var selectedItem: GalleryItem? = nil
+    @State private var selectedItemID: URL? = nil
     @State private var pendingTrashItem: GalleryItem? = nil
 
     private var filteredItems: [GalleryItem] {
@@ -27,6 +27,11 @@ struct GalleryView: View {
         }
     }
 
+    private var selectedItem: GalleryItem? {
+        guard let id = selectedItemID else { return nil }
+        return state.galleryItems.first { $0.id == id }
+    }
+
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: tileSize, maximum: tileSize + 80), spacing: 14)]
     }
@@ -41,7 +46,7 @@ struct GalleryView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 310)
+                    .frame(maxWidth: 340)
 
                     TextField("Search titles, prompts, models…", text: $searchText)
                         .textFieldStyle(.roundedBorder)
@@ -60,7 +65,11 @@ struct GalleryView: View {
                     Button {
                         state.refreshGallery()
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        if state.isScanningGallery {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
                     .help("Refresh Gallery (⌘R)")
                 }
@@ -70,38 +79,48 @@ struct GalleryView: View {
 
                 if filteredItems.isEmpty {
                     ContentUnavailableView(
-                        "No Matching Images",
+                        "No Matching Media",
                         systemImage: "photo.on.rectangle.angled",
-                        description: Text("Generated images and 24H Dynamic Wallpapers will appear here automatically.")
+                        description: Text("Generated images, videos, and 24H Dynamic Wallpapers will appear here automatically.")
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(Array(filteredItems.enumerated()), id: \.element.id) { idx, item in
-                                GalleryCard(item: item, isSelected: selectedItem?.id == item.id, tileHeight: tileSize * 0.48)
+                            ForEach(filteredItems) { item in
+                                GalleryCard(item: item, isSelected: selectedItemID == item.id, tileHeight: tileSize * 0.48)
                                     .onTapGesture(count: 2) {
-                                        selectedItem = item
-                                        state.openLightbox(urls: filteredItems.map(\.url), startAt: idx)
+                                        selectedItemID = item.id
+                                        if item.isVideo {
+                                            NSWorkspace.shared.open(item.url)
+                                        } else {
+                                            openImageLightbox(for: item)
+                                        }
                                     }
                                     .onTapGesture {
-                                        selectedItem = item
+                                        selectedItemID = item.id
                                     }
                                     .contextMenu {
-                                        Button("Quick Inspect / Zoom") {
-                                            state.openLightbox(urls: filteredItems.map(\.url), startAt: idx)
+                                        if item.isVideo {
+                                            Button("Open in QuickTime") { NSWorkspace.shared.open(item.url) }
+                                            Button("Reveal in Finder") { state.revealInFinder(item.url) }
+                                        } else {
+                                            Button("Quick Inspect / Zoom") {
+                                                openImageLightbox(for: item)
+                                            }
+                                            Button("Animate in Video Studio") { state.sendToVideo(item.url) }
+                                            Button("Set as Desktop Wallpaper") { state.applyDesktop(item.url) }
+                                            Button("Remove Background (Apple Vision)") { state.removeBackground(from: item.url) }
+                                            Button("Send to Edit") { state.sendToEdit(item.url) }
+                                            Button("Send to Upscale") { state.sendToUpscale(item.url) }
+                                            if item.embeddedPrompt != nil {
+                                                Button("Reuse Full Recipe") { state.reuseMetadata(from: item) }
+                                            }
+                                            Divider()
+                                            Button("Export / Resize…") { state.exportSheetURL = item.url }
+                                            Button("Copy Image") { state.copyImageToClipboard(item.url) }
+                                            Button("Reveal in Finder") { state.revealInFinder(item.url) }
                                         }
-                                        Button("Set as Desktop Wallpaper") { state.applyDesktop(item.url) }
-                                        Button("Remove Background (Apple Vision)") { state.removeBackground(from: item.url) }
-                                        Button("Send to Edit") { state.sendToEdit(item.url) }
-                                        Button("Send to Upscale") { state.sendToUpscale(item.url) }
-                                        if item.embeddedPrompt != nil {
-                                            Button("Reuse Full Recipe") { state.reuseMetadata(from: item) }
-                                        }
-                                        Divider()
-                                        Button("Export / Resize…") { state.exportSheetURL = item.url }
-                                        Button("Copy Image") { state.copyImageToClipboard(item.url) }
-                                        Button("Reveal in Finder") { state.revealInFinder(item.url) }
                                         Divider()
                                         Button("Move to Trash", role: .destructive) {
                                             pendingTrashItem = item
@@ -119,7 +138,12 @@ struct GalleryView: View {
             if let item = selectedItem {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if item.isDynamicHEIC {
+                        if item.isVideo {
+                            InspectorVideoPlayer(url: item.url, autoplay: false)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 220)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        } else if item.isDynamicHEIC {
                             DynamicWallpaperPlayer(url: item.url, height: 190)
                         } else {
                             AsyncDiskImage(url: item.url, maxPixelSize: 1200)
@@ -128,7 +152,7 @@ struct GalleryView: View {
                                 .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 10))
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                                 .onTapGesture(count: 2) {
-                                    state.openLightbox(urls: [item.url])
+                                    openImageLightbox(for: item)
                                 }
                         }
 
@@ -137,10 +161,14 @@ struct GalleryView: View {
                             .textSelection(.enabled)
 
                         HStack(spacing: 6) {
-                            if item.isDynamicHEIC {
+                            if item.isVideo {
+                                MetricPill(text: "MP4 Video", tint: .purple)
+                            } else if item.isDynamicHEIC {
                                 MetricPill(text: "24H · \(item.frameCount) Frames", tint: .accentColor)
                             }
-                            MetricPill(text: "\(item.pixelWidth)×\(item.pixelHeight)")
+                            if item.pixelWidth > 0 {
+                                MetricPill(text: "\(item.pixelWidth)×\(item.pixelHeight)")
+                            }
                             MetricPill(text: ByteCountFormatter.string(fromByteCount: item.fileSizeBytes, countStyle: .file))
                         }
 
@@ -166,46 +194,55 @@ struct GalleryView: View {
                         }
 
                         VStack(spacing: 8) {
-                            Button {
-                                state.applyDesktop(item.url)
-                            } label: {
-                                Label("Set as Desktop Wallpaper", systemImage: "desktopcomputer")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-
-                            HStack {
-                                Button("Zoom") {
-                                    let urls = filteredItems.map(\.url)
-                                    let idx = urls.firstIndex(of: item.url) ?? 0
-                                    state.openLightbox(urls: urls, startAt: idx)
+                            if item.isVideo {
+                                Button {
+                                    NSWorkspace.shared.open(item.url)
+                                } label: {
+                                    Label("Open in QuickTime Player", systemImage: "play.rectangle.fill")
+                                        .frame(maxWidth: .infinity)
                                 }
-                                .frame(maxWidth: .infinity)
-                                Button("Remove BG") {
-                                    state.removeBackground(from: item.url)
+                                .buttonStyle(.borderedProminent)
+
+                                Button("Reveal in Finder") { state.revealInFinder(item.url) }
+                                    .frame(maxWidth: .infinity)
+                            } else {
+                                Button {
+                                    state.applyDesktop(item.url)
+                                } label: {
+                                    Label("Set as Desktop Wallpaper", systemImage: "desktopcomputer")
+                                        .frame(maxWidth: .infinity)
                                 }
-                                .frame(maxWidth: .infinity)
-                            }
+                                .buttonStyle(.borderedProminent)
 
-                            HStack {
-                                Button("Send to Edit") { state.sendToEdit(item.url) }
-                                    .frame(maxWidth: .infinity)
-                                Button("Send to Upscale") { state.sendToUpscale(item.url) }
-                                    .frame(maxWidth: .infinity)
-                            }
+                                HStack {
+                                    Button("Zoom") { openImageLightbox(for: item) }
+                                        .frame(maxWidth: .infinity)
+                                    Button("Animate") { state.sendToVideo(item.url) }
+                                        .frame(maxWidth: .infinity)
+                                    Button("Remove BG") { state.removeBackground(from: item.url) }
+                                        .frame(maxWidth: .infinity)
+                                }
 
-                            if item.embeddedPrompt != nil {
-                                Button("Reuse Full Recipe in Generate") { state.reuseMetadata(from: item) }
-                                    .frame(maxWidth: .infinity)
-                            }
+                                HStack {
+                                    Button("Send to Edit") { state.sendToEdit(item.url) }
+                                        .frame(maxWidth: .infinity)
+                                    Button("Send to Upscale") { state.sendToUpscale(item.url) }
+                                        .frame(maxWidth: .infinity)
+                                }
 
-                            HStack {
-                                Button("Export…") { state.exportSheetURL = item.url }
-                                    .frame(maxWidth: .infinity)
-                                Button("Copy") { state.copyImageToClipboard(item.url) }
-                                    .frame(maxWidth: .infinity)
-                                Button("Finder") { state.revealInFinder(item.url) }
-                                    .frame(maxWidth: .infinity)
+                                if item.embeddedPrompt != nil {
+                                    Button("Reuse Full Recipe in Generate") { state.reuseMetadata(from: item) }
+                                        .frame(maxWidth: .infinity)
+                                }
+
+                                HStack {
+                                    Button("Export…") { state.exportSheetURL = item.url }
+                                        .frame(maxWidth: .infinity)
+                                    Button("Copy") { state.copyImageToClipboard(item.url) }
+                                        .frame(maxWidth: .infinity)
+                                    Button("Finder") { state.revealInFinder(item.url) }
+                                        .frame(maxWidth: .infinity)
+                                }
                             }
 
                             Button("Move to Trash", role: .destructive) {
@@ -221,9 +258,9 @@ struct GalleryView: View {
                 .frame(minWidth: 300, idealWidth: 340, maxWidth: 400)
             } else {
                 ContentUnavailableView(
-                    "Select an Image",
+                    "Select an Item",
                     systemImage: "sidebar.right",
-                    description: Text("Click any image or 24H wallpaper to inspect details, scrub 24-hour lighting, remove backgrounds, reuse prompts, or apply to desktop. Double-click to zoom.")
+                    description: Text("Click any image, video, or 24H wallpaper to inspect details, scrub 24-hour lighting, remove backgrounds, animate, or apply to desktop.")
                 )
                 .frame(minWidth: 300, idealWidth: 340, maxWidth: 400)
             }
@@ -238,13 +275,19 @@ struct GalleryView: View {
         ) {
             Button("Move to Trash", role: .destructive) {
                 if let item = pendingTrashItem {
-                    if selectedItem?.id == item.id { selectedItem = nil }
+                    if selectedItemID == item.id { selectedItemID = nil }
                     state.trashGalleryItem(item)
                 }
                 pendingTrashItem = nil
             }
             Button("Cancel", role: .cancel) { pendingTrashItem = nil }
         }
+    }
+
+    private func openImageLightbox(for item: GalleryItem) {
+        let imageURLs = filteredItems.filter { !$0.isVideo }.map(\.url)
+        let idx = imageURLs.firstIndex(of: item.url) ?? 0
+        state.openLightbox(urls: imageURLs, startAt: idx)
     }
 }
 
@@ -258,11 +301,29 @@ private struct GalleryCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
-                AsyncDiskImage(url: item.url, contentMode: .fill, maxPixelSize: 560)
+                if item.isVideo {
+                    ZStack {
+                        LinearGradient(colors: [.indigo.opacity(0.45), .black.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        Image(systemName: "play.circle.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
                     .frame(height: max(96, tileHeight))
                     .frame(maxWidth: .infinity)
-                    .clipped()
-                if item.isDynamicHEIC {
+                } else {
+                    AsyncDiskImage(url: item.url, contentMode: .fill, maxPixelSize: 560)
+                        .frame(height: max(96, tileHeight))
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                }
+                if item.isVideo {
+                    Text("VIDEO")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(6)
+                } else if item.isDynamicHEIC {
                     Text("24H")
                         .font(.caption2.bold())
                         .padding(.horizontal, 6)
@@ -277,9 +338,15 @@ private struct GalleryCard: View {
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
             HStack {
-                Text("\(item.pixelWidth)×\(item.pixelHeight)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if item.isVideo {
+                    Text("MP4 Video")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if item.pixelWidth > 0 {
+                    Text("\(item.pixelWidth)×\(item.pixelHeight)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Text(ByteCountFormatter.string(fromByteCount: item.fileSizeBytes, countStyle: .file))
                     .font(.caption2.monospacedDigit())

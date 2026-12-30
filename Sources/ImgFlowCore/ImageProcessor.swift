@@ -8,6 +8,7 @@ import AppKit
 
 public enum ImageProcessorError: LocalizedError, Sendable {
     case unreadableImage(URL)
+    case invalidDimensions(Int, Int)
     case renderFailed(String)
     case invalidFrameCount(Int)
     case metadataFailed
@@ -18,6 +19,7 @@ public enum ImageProcessorError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unreadableImage(let u): return "Could not read image: \(u.lastPathComponent)"
+        case .invalidDimensions(let w, let h): return "Invalid target dimensions: \(w)×\(h)."
         case .renderFailed(let m): return "Image processing failed: \(m)"
         case .invalidFrameCount(let c): return "Dynamic HEIC requires at least 2 frames (got \(c))."
         case .metadataFailed: return "Failed to encode Apple h24 Dynamic Wallpaper XMP metadata."
@@ -29,9 +31,12 @@ public enum ImageProcessorError: LocalizedError, Sendable {
 }
 
 public struct ImageProcessor: Sendable {
+    // CIContext is documented thread-safe and expensive to allocate per call.
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
     public init() {}
 
-    /// High-quality Lanczos scale + center-crop to exact target dimensions, saved in PNG/JPEG/HEIC/TIFF.
+    /// High-quality Lanczos scale + center-crop to exact target dimensions, honoring EXIF orientation.
     public func resizeAndExport(
         source: URL,
         destination: URL,
@@ -41,26 +46,34 @@ public struct ImageProcessor: Sendable {
         quality: Double = 0.94,
         preserveMetadataFrom: URL? = nil
     ) throws {
-        guard let cgSource = loadCGImage(from: source) else {
+        guard targetWidth >= 16, targetHeight >= 16, targetWidth <= 16384, targetHeight <= 16384 else {
+            throw ImageProcessorError.invalidDimensions(targetWidth, targetHeight)
+        }
+
+        guard let ciOriented = CIImage(contentsOf: source, options: [.applyOrientationProperty: true]) else {
             throw ImageProcessorError.unreadableImage(source)
         }
 
-        let srcW = Double(cgSource.width)
-        let srcH = Double(cgSource.height)
+        let srcW = Double(ciOriented.extent.width)
+        let srcH = Double(ciOriented.extent.height)
+        guard srcW > 0, srcH > 0 else {
+            throw ImageProcessorError.unreadableImage(source)
+        }
         let dstW = Double(targetWidth)
         let dstH = Double(targetHeight)
 
         let finalCG: CGImage
-        if cgSource.width == targetWidth && cgSource.height == targetHeight {
-            finalCG = cgSource
+        if Int(srcW.rounded()) == targetWidth && Int(srcH.rounded()) == targetHeight {
+            guard let cg = Self.sharedCIContext.createCGImage(ciOriented, from: ciOriented.extent) else {
+                throw ImageProcessorError.renderFailed("Failed to rasterize oriented image")
+            }
+            finalCG = cg
         } else {
             let scale = max(dstW / srcW, dstH / srcH)
-            let ciImage = CIImage(cgImage: cgSource)
-
             guard let lanczos = CIFilter(name: "CILanczosScaleTransform") else {
                 throw ImageProcessorError.renderFailed("CILanczosScaleTransform unavailable")
             }
-            lanczos.setValue(ciImage, forKey: kCIInputImageKey)
+            lanczos.setValue(ciOriented, forKey: kCIInputImageKey)
             lanczos.setValue(scale, forKey: kCIInputScaleKey)
             lanczos.setValue(1.0, forKey: kCIInputAspectRatioKey)
 
@@ -73,8 +86,7 @@ public struct ImageProcessor: Sendable {
             let cropY = scaledRect.origin.y + (scaledRect.height - dstH) / 2.0
             let cropRect = CGRect(x: cropX.rounded(), y: cropY.rounded(), width: dstW, height: dstH)
 
-            let context = CIContext(options: [.useSoftwareRenderer: false])
-            guard let rasterized = context.createCGImage(scaled, from: cropRect) else {
+            guard let rasterized = Self.sharedCIContext.createCGImage(scaled, from: cropRect) else {
                 throw ImageProcessorError.renderFailed("Failed to rasterize cropped image")
             }
             finalCG = rasterized
@@ -85,7 +97,8 @@ public struct ImageProcessor: Sendable {
 
     /// Exports an image directly to another format without resizing.
     public func convertImage(source: URL, destination: URL, format: OutputImageFormat, quality: Double = 0.94) throws {
-        guard let cg = loadCGImage(from: source) else {
+        guard let ciOriented = CIImage(contentsOf: source, options: [.applyOrientationProperty: true]),
+              let cg = Self.sharedCIContext.createCGImage(ciOriented, from: ciOriented.extent) else {
             throw ImageProcessorError.unreadableImage(source)
         }
         try writeCGImage(cg, to: destination, format: format, quality: quality, preserveMetadataFrom: source)
@@ -93,10 +106,9 @@ public struct ImageProcessor: Sendable {
 
     /// Zero-download, Neural-Engine foreground cutout using macOS Apple Vision. Outputs a transparent PNG.
     public func removeBackground(source: URL, destination: URL) throws {
-        guard let cgSource = loadCGImage(from: source) else {
+        guard let ciSource = CIImage(contentsOf: source, options: [.applyOrientationProperty: true]) else {
             throw ImageProcessorError.unreadableImage(source)
         }
-        let ciSource = CIImage(cgImage: cgSource)
         let request = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(ciImage: ciSource, options: [:])
         try handler.perform([request])
@@ -111,8 +123,7 @@ public struct ImageProcessor: Sendable {
             croppedToInstancesExtent: false
         )
         let maskedCI = CIImage(cvPixelBuffer: maskedBuffer)
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let finalCG = context.createCGImage(maskedCI, from: maskedCI.extent) else {
+        guard let finalCG = Self.sharedCIContext.createCGImage(maskedCI, from: maskedCI.extent) else {
             throw ImageProcessorError.renderFailed("Failed to render foreground cutout.")
         }
         try writeCGImage(finalCG, to: destination, format: .png, quality: 1.0, preserveMetadataFrom: source)
@@ -144,12 +155,17 @@ public struct ImageProcessor: Sendable {
         }
         if let metaURL = preserveMetadataFrom,
            let srcMeta = CGImageSourceCreateWithURL(metaURL as CFURL, nil),
-           let exif = CGImageSourceCopyPropertiesAtIndex(srcMeta, 0, nil) as? [CFString: Any] {
-            if let exifDict = exif[kCGImagePropertyExifDictionary] {
+           let meta = CGImageSourceCopyPropertiesAtIndex(srcMeta, 0, nil) as? [CFString: Any] {
+            if let exifDict = meta[kCGImagePropertyExifDictionary] {
                 props[kCGImagePropertyExifDictionary] = exifDict
             }
-            if let tiffDict = exif[kCGImagePropertyTIFFDictionary] {
-                props[kCGImagePropertyTIFFDictionary] = tiffDict
+            if var tiffDict = meta[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                // Pixels are already upright; drop stale orientation so viewers don't rotate twice.
+                tiffDict.removeValue(forKey: kCGImagePropertyTIFFOrientation)
+                if !tiffDict.isEmpty { props[kCGImagePropertyTIFFDictionary] = tiffDict }
+            }
+            if format == .png, let pngDict = meta[kCGImagePropertyPNGDictionary] {
+                props[kCGImagePropertyPNGDictionary] = pngDict
             }
         }
 
@@ -194,8 +210,7 @@ public struct ImageProcessor: Sendable {
         let meta = CGImageMetadataCreateMutable()
         let ns = "http://ns.apple.com/namespace/1.0/" as CFString
         let prefix = "apple_desktop" as CFString
-        var err: Unmanaged<CFError>?
-        guard CGImageMetadataRegisterNamespaceForPrefix(meta, ns, prefix, &err),
+        guard CGImageMetadataRegisterNamespaceForPrefix(meta, ns, prefix, nil),
               let tag = CGImageMetadataTagCreate(ns, prefix, "h24" as CFString, .string, b64 as CFString),
               CGImageMetadataSetTagWithPath(meta, nil, "apple_desktop:h24" as CFString, tag) else {
             throw ImageProcessorError.metadataFailed
@@ -238,7 +253,6 @@ public struct ImageProcessor: Sendable {
             if !parsed.isEmpty { return parsed }
         }
 
-        // Fallback evenly spaced schedule for solar/multi-frame HEICs
         return (0..<count).map { i in
             DynamicFrameInfo(index: i, timeFraction: Double(i) / Double(count))
         }
@@ -265,7 +279,7 @@ public struct ImageProcessor: Sendable {
         return (w, h, count, isDyn, meta)
     }
 
-    public func parseMFluxMetadata(from props: [CFString: Any]?) -> MFluxMetadata {
+    private func parseMFluxMetadata(from props: [CFString: Any]?) -> MFluxMetadata {
         guard let props else { return MFluxMetadata() }
         var commentText: String?
         if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
@@ -312,7 +326,6 @@ public struct ImageProcessor: Sendable {
         return CGImageSourceCreateImageAtIndex(src, frameIndex, nil)
     }
 
-    /// Loads a downsampled thumbnail CGImage directly via ImageIO (fast & low memory for large 5120×1440 galleries).
     public func loadThumbnailCGImage(from url: URL, maxPixelSize: Int = 640, frameIndex: Int = 0) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let opts: [CFString: Any] = [
@@ -324,13 +337,18 @@ public struct ImageProcessor: Sendable {
         return CGImageSourceCreateThumbnailAtIndex(src, frameIndex, opts as CFDictionary)
     }
 
-    /// Sets a wallpaper on all connected displays via System Events (reliably persists to macOS Wallpaper Store).
+    /// Sets a wallpaper on all connected displays via System Events using argv (zero AppleScript injection risk).
     public func applyDesktopWallpaper(url: URL) throws {
-        let escaped = url.path.replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "tell application \"System Events\" to tell every desktop to set picture to POSIX file \"\(escaped)\""
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script]
+        proc.arguments = [
+            "-e", "on run argv",
+            "-e", "tell application \"System Events\" to tell every desktop to set picture to POSIX file (item 1 of argv)",
+            "-e", "end run",
+            url.path,
+        ]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
@@ -338,7 +356,8 @@ public struct ImageProcessor: Sendable {
         }
     }
 
-    /// Syncs all `.heic` wallpapers from `wallpaperDir` into `WallpaperImageExtension`'s sandbox container so they show up under System Settings -> Wallpaper -> Your Photos.
+    /// Syncs `.heic` wallpapers from `wallpaperDir` into `WallpaperImageExtension`'s sandbox container.
+    /// Uses exact directory-prefix matching so unrelated user photos in other folders are never removed.
     @discardableResult
     public func syncWallpapersToSystemSettings(wallpaperDir: URL, reopenSettings: Bool = false) throws -> (total: Int, added: Int) {
         let fm = FileManager.default
@@ -349,6 +368,7 @@ public struct ImageProcessor: Sendable {
         guard fm.fileExists(atPath: plistURL.path) else {
             throw ImageProcessorError.systemSyncFailed("WallpaperImageExtension preferences not found on this macOS version.")
         }
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
         if reopenSettings {
             _ = try? runSimple("/usr/bin/osascript", ["-e", "tell application \"System Settings\" to quit"])
@@ -360,24 +380,32 @@ public struct ImageProcessor: Sendable {
             throw ImageProcessorError.systemSyncFailed("Could not decode WallpaperImageExtension plist.")
         }
 
+        let normalizedDirURL = wallpaperDir.standardizedFileURL
+        var dirPrefix = normalizedDirURL.absoluteString
+        if !dirPrefix.hasSuffix("/") { dirPrefix += "/" }
+
         var kept: [Data] = []
         var existingByURL: [String: Data] = [:]
-        let dirMarker = wallpaperDir.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? wallpaperDir.lastPathComponent
         if let oldFiles = root["ChoiceRequests.ImageFiles"] as? [Data] {
             for raw in oldFiles {
                 if let obj = try? PropertyListSerialization.propertyList(from: raw, format: nil) as? [String: Any],
                    let orig = obj["originalURL"] as? [String: Any],
                    let rel = orig["relative"] as? String {
-                    if rel.contains(dirMarker) {
+                    let isDirectHeicInManagedDir = rel.hasPrefix(dirPrefix)
+                        && !rel.dropFirst(dirPrefix.count).contains("/")
+                        && rel.lowercased().hasSuffix(".heic")
+                    if isDirectHeicInManagedDir {
                         existingByURL[rel] = raw
                     } else {
                         kept.append(raw)
                     }
+                } else {
+                    kept.append(raw)
                 }
             }
         }
 
-        let heics = (try? fm.contentsOfDirectory(at: wallpaperDir, includingPropertiesForKeys: nil))?
+        let heics = (try? fm.contentsOfDirectory(at: normalizedDirURL, includingPropertiesForKeys: nil))?
             .filter { $0.pathExtension.lowercased() == "heic" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
 
@@ -385,7 +413,7 @@ public struct ImageProcessor: Sendable {
         var added = 0
         let now = Date()
         for (idx, srcURL) in heics.enumerated() {
-            let rel = srcURL.absoluteString
+            let rel = srcURL.standardizedFileURL.absoluteString
             if let existing = existingByURL[rel] {
                 newEntries.append(existing)
                 continue
@@ -423,8 +451,8 @@ public struct ImageProcessor: Sendable {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
         try p.run()
         p.waitUntilExit()
         return p.terminationStatus

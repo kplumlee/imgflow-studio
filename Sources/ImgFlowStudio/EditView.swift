@@ -8,8 +8,29 @@ struct EditView: View {
         GenerationModel.allCases.filter(\.supportsEdit)
     }
 
+    private var actualOutputSizeLabel: String {
+        let dims: (Int, Int)
+        if state.editPreset == .custom {
+            dims = state.editUseSeedVR2
+                ? (min(8192, max(256, state.editCustomWidth)), min(8192, max(256, state.editCustomHeight)))
+                : AspectPreset.alignedBaseSize(targetWidth: state.editCustomWidth, targetHeight: state.editCustomHeight)
+        } else {
+            dims = state.editUseSeedVR2 ? state.editPreset.targetUpscaledSize : state.editPreset.baseGenerationSize
+        }
+        return "Output \(dims.0)×\(dims.1)"
+    }
+
     var body: some View {
         @Bindable var s = state
+        let modelBinding = Binding<GenerationModel>(
+            get: { s.editModel },
+            set: { newM in
+                s.editModel = newM
+                s.editSteps = newM.defaultSteps
+                s.editGuidance = newM.defaultGuidance
+            }
+        )
+
         HSplitView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -22,8 +43,12 @@ struct EditView: View {
                             subtitle: "Supports 1 to 10 images for FLUX 3 / FLUX.2 / Qwen 2.1 / Ideogram 4.6 editing",
                             allowMultiple: true
                         ) { urls in
+                            let oldFirst = s.editReferenceImages.first
                             for u in urls where !s.editReferenceImages.contains(u) && s.editReferenceImages.count < 10 {
                                 s.editReferenceImages.append(u)
+                            }
+                            if s.editReferenceImages.first != oldFirst {
+                                s.latestEditedURL = nil
                             }
                         }
 
@@ -36,7 +61,9 @@ struct EditView: View {
                                                 .frame(width: 92, height: 64)
                                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                                             Button {
+                                                let wasFirst = (s.editReferenceImages.first == url)
                                                 s.editReferenceImages.removeAll { $0 == url }
+                                                if wasFirst { s.latestEditedURL = nil }
                                             } label: {
                                                 Image(systemName: "xmark.circle.fill")
                                                     .foregroundStyle(.white, .black.opacity(0.75))
@@ -50,12 +77,13 @@ struct EditView: View {
                             HStack {
                                 Button("Clear All References") {
                                     s.editReferenceImages.removeAll()
+                                    s.latestEditedURL = nil
                                 }
                                 .font(.caption)
                                 .buttonStyle(.borderless)
                                 Spacer()
                                 if let first = s.editReferenceImages.first {
-                                    Button("Remove BG (Vision)") {
+                                    Button("Remove BG (1st Ref)") {
                                         state.removeBackground(from: first)
                                     }
                                     .controlSize(.small)
@@ -76,15 +104,11 @@ struct EditView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    StudioSectionCard(title: "Settings") {
-                        Picker("Edit Model", selection: $s.editModel) {
+                    StudioSectionCard(title: "Settings", trailingBadge: actualOutputSizeLabel) {
+                        Picker("Edit Model", selection: modelBinding) {
                             ForEach(editableModels) { m in
                                 Text("\(m.displayName)\(state.isModelInstalled(m) ? " ✓" : "")").tag(m)
                             }
-                        }
-                        .onChange(of: s.editModel) { _, newM in
-                            s.editSteps = newM.defaultSteps
-                            s.editGuidance = newM.defaultGuidance
                         }
 
                         Picker("Output Aspect", selection: $s.editPreset) {
@@ -92,6 +116,12 @@ struct EditView: View {
                                 Text(p.displayName).tag(p)
                             }
                         }
+                        .onChange(of: s.editPreset) { _, newP in
+                            if newP != .custom {
+                                s.editSeedVR2Res = newP.seedVR2ShortSide
+                            }
+                        }
+
                         if s.editPreset == .custom {
                             HStack {
                                 Text("W")
@@ -126,15 +156,28 @@ struct EditView: View {
 
                         HStack {
                             Text("Seed")
-                            TextField("Random", text: $s.editSeedText).textFieldStyle(.roundedBorder).frame(width: 110)
+                            TextField("Random", text: $s.editSeedText)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 110)
+                                .onChange(of: s.editSeedText) { _, val in
+                                    let filtered = val.filter(\.isNumber)
+                                    if filtered != val { s.editSeedText = filtered }
+                                }
                             Picker("Format", selection: $s.editFormat) {
                                 ForEach(OutputImageFormat.allCases) { f in Text(f.displayName).tag(f) }
                             }
                         }
 
                         Toggle("Upscale Result with SeedVR2", isOn: $s.editUseSeedVR2)
+                        if s.editUseSeedVR2 {
+                            Picker("Upscaler", selection: $s.editUpscalerModel) {
+                                ForEach(UpscalerModel.allCases) { u in Text(u.displayName).tag(u) }
+                            }
+                        }
                         Toggle("Live Step-by-Step Preview", isOn: $s.editLiveStepPreview)
                     }
+
+                    EngineSetupWarningBanner()
 
                     Button {
                         state.enqueueEdit()
@@ -153,19 +196,10 @@ struct EditView: View {
             .frame(minWidth: 390, idealWidth: 430, maxWidth: 490)
 
             VStack(spacing: 12) {
+                ActiveJobProgressBar()
+
                 if let liveStep = state.liveStepPreviewURL, state.activeJob != nil {
-                    ZStack(alignment: .topLeading) {
-                        AsyncDiskImage(url: liveStep, contentMode: .fit, enableDragOut: false)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 12))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                        Label("Live Edit Preview", systemImage: "waveform.path.ecg")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(12)
-                    }
+                    LiveStepPreviewPane(url: liveStep, label: "Live Edit Preview")
                 } else if let before = state.editReferenceImages.first, let after = state.latestEditedURL {
                     BeforeAfterSlider(beforeURL: before, afterURL: after)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -173,12 +207,20 @@ struct EditView: View {
                         Text(after.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
                         Button("Zoom") { state.openLightbox(urls: [after, before], startAt: 0) }
-                        Button("Use as Reference") { state.editReferenceImages = [after] }
-                        Button("Remove BG") { state.removeBackground(from: after) }
-                        Button("Upscale") { state.sendToUpscale(after) }
+                        Button("Use as Ref") {
+                            state.editReferenceImages = [after]
+                            state.latestEditedURL = nil
+                        }
                         Button("Export…") { state.exportSheetURL = after }
-                        Button("Copy") { state.copyImageToClipboard(after) }
-                        Button("Finder") { state.revealInFinder(after) }
+                        Menu("More") {
+                            Button("Animate in Video Studio") { state.sendToVideo(after) }
+                            Button("Remove Background (Apple Vision)") { state.removeBackground(from: after) }
+                            Button("Send to Upscale") { state.sendToUpscale(after) }
+                            Divider()
+                            Button("Copy Image") { state.copyImageToClipboard(after) }
+                            Button("Reveal in Finder") { state.revealInFinder(after) }
+                        }
+                        .frame(width: 72)
                     }
                     .controlSize(.small)
                 } else if let ref = state.editReferenceImages.first {

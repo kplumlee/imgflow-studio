@@ -5,22 +5,15 @@ import Foundation
 public struct SystemHardwareInfo: Sendable, Equatable {
     public let chipName: String
     public let memoryGB: Int
-    public let isAppleSilicon: Bool
     public let recommendedLowRAM: Bool
 
     public static func current() -> SystemHardwareInfo {
         let bytes = ProcessInfo.processInfo.physicalMemory
         let gb = max(8, Int((Double(bytes) / 1_073_741_824.0).rounded()))
         let brand = readSysctlString("machdep.cpu.brand_string") ?? "Apple Silicon"
-        #if arch(arm64)
-        let arm = true
-        #else
-        let arm = false
-        #endif
         return SystemHardwareInfo(
             chipName: brand,
             memoryGB: gb,
-            isAppleSilicon: arm,
             recommendedLowRAM: gb <= 24
         )
     }
@@ -243,12 +236,19 @@ public enum GenerationModel: String, CaseIterable, Identifiable, Codable, Sendab
         }
     }
 
-    /// Matches a model name string found inside mflux EXIF metadata back to a known GenerationModel.
+    /// Matches a model name string found inside mflux EXIF metadata back to a known GenerationModel (longest match first so `qwen-image-2.1-turbo` wins over `qwen-image-2.1`).
     public static func fromMetadataString(_ raw: String?) -> GenerationModel? {
         guard let raw = raw?.lowercased(), !raw.isEmpty else { return nil }
-        for m in allCases {
+        let ordered = allCases.sorted { $0.rawValue.count > $1.rawValue.count }
+        for m in ordered {
             if raw.contains(m.rawValue.lowercased()) { return m }
-            if m.cacheMatchTokens.contains(where: { raw.contains($0.lowercased()) }) { return m }
+        }
+        for m in ordered {
+            let exclude = m == .qwenImage21 ? ["turbo"] : []
+            if m.cacheMatchTokens.contains(where: { raw.contains($0.lowercased()) }) &&
+               !exclude.contains(where: { raw.contains($0) }) {
+                return m
+            }
         }
         return nil
     }
@@ -348,8 +348,6 @@ public enum AspectPreset: String, CaseIterable, Identifiable, Codable, Sendable 
         case .custom: return "Custom Size"
         }
     }
-
-    public var shortTag: String { rawValue }
 
     public var baseGenerationSize: (width: Int, height: Int) {
         switch self {
@@ -725,6 +723,7 @@ public enum StudioJobKind: Sendable, Codable {
     case edit(EditRequest)
     case upscale(UpscaleRequest)
     case wallpaper(WallpaperRequest)
+    case video(VideoRequest)
 
     public var title: String {
         switch self {
@@ -732,6 +731,7 @@ public enum StudioJobKind: Sendable, Codable {
         case .edit(let r): return "Edit: \(r.prompt.prefix(46))"
         case .upscale(let r): return "Upscale: \(r.inputImage.lastPathComponent)"
         case .wallpaper(let r): return "24H Wallpaper: \(r.sceneName)"
+        case .video(let r): return "Video (\(r.model.shortName)): \(r.prompt.prefix(40))"
         }
     }
 
@@ -741,6 +741,7 @@ public enum StudioJobKind: Sendable, Codable {
         case .edit: return "Edit"
         case .upscale: return "SeedVR2"
         case .wallpaper: return "24H HEIC"
+        case .video: return "Video"
         }
     }
 }
@@ -789,10 +790,10 @@ public struct GalleryItem: Identifiable, Hashable, Sendable {
     public let pixelHeight: Int
     public let frameCount: Int
     public let isDynamicHEIC: Bool
+    public let isVideo: Bool
     public let metadata: MFluxMetadata
 
     public var embeddedPrompt: String? { metadata.prompt }
-    public var embeddedSeed: Int? { metadata.seed }
     public var embeddedModel: String? { metadata.model }
 
     public init(
@@ -805,6 +806,7 @@ public struct GalleryItem: Identifiable, Hashable, Sendable {
         pixelHeight: Int,
         frameCount: Int,
         isDynamicHEIC: Bool,
+        isVideo: Bool = false,
         metadata: MFluxMetadata = MFluxMetadata()
     ) {
         self.id = url
@@ -817,6 +819,7 @@ public struct GalleryItem: Identifiable, Hashable, Sendable {
         self.pixelHeight = pixelHeight
         self.frameCount = frameCount
         self.isDynamicHEIC = isDynamicHEIC
+        self.isVideo = isVideo
         self.metadata = metadata
     }
 }
@@ -824,6 +827,7 @@ public struct GalleryItem: Identifiable, Hashable, Sendable {
 public enum GalleryCategory: String, CaseIterable, Identifiable, Sendable {
     case all = "All"
     case generated = "AI Studio"
+    case videos = "Videos"
     case wallpapers = "24H Wallpapers"
 
     public var id: String { rawValue }

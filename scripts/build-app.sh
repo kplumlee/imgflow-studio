@@ -8,28 +8,36 @@ BUNDLE_ID="com.kplumlee.imgflowstudio"
 EXECUTABLE="ImgFlowStudio"
 ENTITLEMENTS="ImgFlowStudio.entitlements"
 INSTALL_DIR="/Applications"
-VERSION="2.0.0"
+VERSION="3.0.0"
 
 DO_INSTALL=false
 DO_DMG=false
 REQUIRE_SIGNED=false
 NOTARIZE_PROFILE=""
 
+ICON_TMP=""
+DMG_STAGE=""
+cleanup() {
+    [[ -n "${ICON_TMP}" ]] && rm -rf "${ICON_TMP}" || true
+    [[ -n "${DMG_STAGE}" ]] && rm -rf "${DMG_STAGE}" || true
+}
+trap cleanup EXIT
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --install) DO_INSTALL=true; shift ;;
         --dmg) DO_DMG=true; shift ;;
         --require-signed) REQUIRE_SIGNED=true; shift ;;
-        --notarize) NOTARIZE_PROFILE="${2:?--notarize requires a notarytool profile}"; shift 2 ;;
+        --notarize) NOTARIZE_PROFILE="${2:?--notarize requires a notarytool profile}"; DO_DMG=true; shift 2 ;;
         -h|--help)
             cat <<'USAGE'
 Usage: ./scripts/build-app.sh [--install] [--dmg] [--require-signed] [--notarize <profile>]
 
 Options:
-  --install             Install to /Applications/ImgFlow Studio.app and launch
+  --install             Install to /Applications/ImgFlow Studio.app
   --dmg                 Build shareable ImgFlowStudio.dmg in repo root
   --require-signed      Fail if no Apple Developer certificate is present in Keychain
-  --notarize <profile>  Notarize and staple with xcrun notarytool (requires Developer ID Application)
+  --notarize <profile>  Build, notarize, and staple ImgFlowStudio.dmg (requires Developer ID Application)
 USAGE
             exit 0
             ;;
@@ -65,6 +73,14 @@ if [[ -n "${NOTARIZE_PROFILE}" && "${SIGN_ID}" != Developer\ ID\ Application:* ]
     exit 1
 fi
 
+UV_BIN="$(command -v uv || true)"
+if [[ -z "${UV_BIN}" || ! -f "${UV_BIN}" ]]; then
+    if [[ "${DO_DMG}" == true || "${REQUIRE_SIGNED}" == true ]]; then
+        echo "ERROR: Standalone 'uv' binary not found on PATH; refusing to package an incomplete shareable bundle." >&2
+        exit 1
+    fi
+fi
+
 DEV_DIR="/Applications/Xcode.app/Contents/Developer"
 if [[ ! -d "${DEV_DIR}" ]]; then
     DEV_DIR="$(xcode-select -p)"
@@ -89,10 +105,7 @@ mkdir -p "${APP_NAME}/Contents/MacOS" "${APP_NAME}/Contents/Resources/bin"
 
 cp "${BINARY}" "${APP_NAME}/Contents/MacOS/${EXECUTABLE}"
 iconutil -c icns "${ICONSET_DIR}" -o "${APP_NAME}/Contents/Resources/AppIcon.icns"
-rm -rf "${ICON_TMP}"
 
-# Bundle standalone arm64 `uv` inside Contents/Resources/bin/uv so shared Macs need zero Homebrew/Python/Terminal
-UV_BIN="$(command -v uv || true)"
 if [[ -n "${UV_BIN}" && -f "${UV_BIN}" ]]; then
     echo "==> Bundling standalone uv binary for zero-Terminal sharing..."
     cp -L "${UV_BIN}" "${APP_NAME}/Contents/Resources/bin/uv"
@@ -147,11 +160,10 @@ codesign --verify --deep --strict --verbose=2 "${APP_NAME}"
 if [[ "${DO_DMG}" == true ]]; then
     echo "==> Packaging ImgFlowStudio.dmg..."
     DMG_STAGE="$(mktemp -d)"
-    cp -R "${APP_NAME}" "${DMG_STAGE}/"
+    ditto "${APP_NAME}" "${DMG_STAGE}/${APP_NAME}"
     ln -s /Applications "${DMG_STAGE}/Applications"
     rm -f "ImgFlowStudio.dmg"
     hdiutil create -volname "ImgFlow Studio" -srcfolder "${DMG_STAGE}" -ov -format UDZO "ImgFlowStudio.dmg"
-    rm -rf "${DMG_STAGE}"
     if [[ "${SIGN_ID}" != "-" ]]; then
         codesign --force --sign "${SIGN_ID}" --timestamp "ImgFlowStudio.dmg"
     fi
@@ -168,6 +180,6 @@ if [[ "${DO_INSTALL}" == true ]]; then
     osascript -e 'tell application "ImgFlow Studio" to quit' 2>/dev/null || true
     sleep 1
     rm -rf "${INSTALL_DIR}/${APP_NAME}"
-    cp -R "${APP_NAME}" "${INSTALL_DIR}/${APP_NAME}"
+    ditto "${APP_NAME}" "${INSTALL_DIR}/${APP_NAME}"
     echo "==> Installed ${INSTALL_DIR}/${APP_NAME}"
 fi

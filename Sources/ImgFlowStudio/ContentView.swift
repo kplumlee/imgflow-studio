@@ -35,7 +35,6 @@ struct ContentView: View {
 
                 Divider()
 
-                // Compact live hardware, engine & active job footer
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         Circle()
@@ -98,6 +97,7 @@ struct ContentView: View {
                     case .edit: EditView()
                     case .upscale: UpscaleView()
                     case .wallpaper: WallpaperView()
+                    case .video: VideoView()
                     case .gallery: GalleryView()
                     case .queueAndModels: QueueAndModelsView()
                     }
@@ -105,15 +105,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if let banner = state.statusBanner {
-                    Text(banner)
-                        .font(.callout.weight(.medium))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(.ultraThickMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
-                        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
-                        .padding(.bottom, 18)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    StatusToastPill(message: banner)
                 }
             }
             .animation(.spring(duration: 0.28, bounce: 0.0), value: state.statusBanner)
@@ -143,7 +135,7 @@ struct ContentView: View {
     }
 }
 
-private struct IdentifiableURL: Identifiable {
+struct IdentifiableURL: Identifiable {
     let url: URL
     var id: String { url.path }
 }

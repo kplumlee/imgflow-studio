@@ -8,6 +8,7 @@ public enum StudioTab: String, CaseIterable, Identifiable, Sendable {
     case edit = "Edit & Compose"
     case upscale = "Upscale (SeedVR2)"
     case wallpaper = "24H Wallpaper"
+    case video = "Video Studio"
     case gallery = "Gallery"
     case queueAndModels = "Queue & Models"
 
@@ -19,6 +20,7 @@ public enum StudioTab: String, CaseIterable, Identifiable, Sendable {
         case .edit: return "wand.and.stars"
         case .upscale: return "arrow.up.left.and.arrow.down.right"
         case .wallpaper: return "sun.and.horizon"
+        case .video: return "film.stack"
         case .gallery: return "photo.on.rectangle.angled"
         case .queueAndModels: return "cpu"
         }
@@ -39,8 +41,10 @@ final class AppState {
     // Hardware & Environment
     let hardware: SystemHardwareInfo = SystemHardwareInfo.current()
     var engineLocation: EngineLocation = EngineRunner.locateEngine()
+    var videoEngineLocation: VideoEngineLocation = VideoRunner.locateVideoEngine()
     var externalMFluxWarning: String? = nil
     var isInstallingEngine = false
+    var isInstallingVideoEngine = false
     var engineInstallLog: [String] = []
     var downloadingModelKey: String? = nil
     var modelDownloadProgress: Double = 0.0
@@ -62,6 +66,9 @@ final class AppState {
     }
     var stillsDirectory: URL {
         didSet { UserDefaults.standard.set(stillsDirectory.path, forKey: "stillsDirectory") }
+    }
+    var videoDirectory: URL {
+        didSet { UserDefaults.standard.set(videoDirectory.path, forKey: "videoDirectory") }
     }
     var lowRAMMode: Bool {
         didSet { UserDefaults.standard.set(lowRAMMode, forKey: "lowRAMMode") }
@@ -93,10 +100,9 @@ final class AppState {
     var genLiveStepPreview: Bool = false
     var genUseSeedVR2: Bool = true
     var genUpscalerModel: UpscalerModel = .seedvr2_7b
-    var genSeedVR2Res: Int = 1472
+    var genSeedVR2Res: Int = AspectPreset.wide16x9.seedVR2ShortSide
     var genSeedVR2Softness: Double = 0.0
     var genFormat: OutputImageFormat = .png
-    var genJpegQuality: Double = 0.94
     var latestGeneratedURLs: [URL] = []
 
     // Edit tab state
@@ -110,12 +116,10 @@ final class AppState {
     var editSteps: Int = 16
     var editGuidance: Double = 4.0
     var editSeedText: String = ""
-    var editLoRAs: [LoRASpec] = []
     var editLiveStepPreview: Bool = false
     var editUseSeedVR2: Bool = true
     var editUpscalerModel: UpscalerModel = .seedvr2_7b
-    var editSeedVR2Res: Int = 1472
-    var editSeedVR2Softness: Double = 0.0
+    var editSeedVR2Res: Int = AspectPreset.wide16x9.seedVR2ShortSide
     var editFormat: OutputImageFormat = .png
     var latestEditedURL: URL? = nil
 
@@ -152,9 +156,35 @@ final class AppState {
     var latestWallpaperHEIC: URL? = nil
     var latestWallpaperStills: [URL] = []
 
+    // Video Studio tab state
+    var vidPrompt: String = ""
+    var vidNegativePrompt: String = ""
+    var vidModel: VideoModel = .ltx2Distilled
+    var vidLTXPipeline: LTX2Pipeline = .distilled
+    var vidWanScheduler: WanScheduler = .unipc
+    var vidAspectPreset: VideoAspectPreset = .landscapeFast
+    var vidCustomWidth: Int = 768
+    var vidCustomHeight: Int = 512
+    var vidNumFrames: Int = 97
+    var vidFPS: Int = 24
+    var vidSteps: Int = VideoModel.ltx2Distilled.defaultSteps
+    var vidCFGScale: Double = VideoModel.ltx2Distilled.defaultGuidance
+    var vidSeedText: String = ""
+    var vidEnableAudio: Bool = true
+    var vidEnhancePrompt: Bool = false
+    var vidStartImage: URL? = nil
+    var vidStartStrength: Double = 0.85
+    var vidEndImage: URL? = nil
+    var vidEndStrength: Double = 0.85
+    var vidTiling: VideoTilingMode = .auto
+    var vidLoraPath: String = ""
+    var vidLoraStrength: Double = 0.8
+    var vidTrimFirstFrames: Int = 0
+    var vidCustomRepo: String = ""
+    var latestVideoURL: URL? = nil
+
     // Queue & Live Step Preview
     var jobs: [StudioJob] = []
-    var isProcessingQueue = false
     var liveStepPreviewURL: URL? = nil
     var statusBanner: String? = nil
 
@@ -162,40 +192,45 @@ final class AppState {
     var galleryItems: [GalleryItem] = []
     var isScanningGallery = false
 
-    private let runner = EngineRunner()
-    private let setupRunner = EngineRunner()
-    private let processor = ImageProcessor()
-    private let modelStore = ModelStore()
-    private let libraryStore = StudioLibraryStore()
+    // Internal concurrency handles (untracked by SwiftUI observation)
+    @ObservationIgnored private var isProcessingQueue = false
+    @ObservationIgnored private var activeJobTask: Task<Void, Never>?
+    @ObservationIgnored private var setupTask: Task<Void, Never>?
+    @ObservationIgnored private var envRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var galleryScanTask: Task<Void, Never>?
+    @ObservationIgnored private var bannerTask: Task<Void, Never>?
+
+    @ObservationIgnored private let runner = EngineRunner()
+    @ObservationIgnored private let setupRunner = EngineRunner()
+    @ObservationIgnored private let videoRunner = VideoRunner()
+    @ObservationIgnored private let videoSetupRunner = VideoRunner()
+    @ObservationIgnored private let processor = ImageProcessor()
+    @ObservationIgnored private let modelStore = ModelStore()
+    @ObservationIgnored private let libraryStore = StudioLibraryStore()
 
     init() {
         let fm = FileManager.default
         let pics = fm.homeDirectoryForCurrentUser.appendingPathComponent("Pictures", isDirectory: true)
-        let hw = SystemHardwareInfo.current()
+        let hw = self.hardware
 
-        if let savedCache = UserDefaults.standard.string(forKey: "cacheDirectory") {
-            self.cacheDirectory = URL(fileURLWithPath: savedCache, isDirectory: true)
-        } else {
-            self.cacheDirectory = ModelStore.defaultCacheDirectory()
+        func resolveSavedDir(key: String, fallback: URL) -> URL {
+            guard let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty else { return fallback }
+            // Guard against unmounted external drives (e.g. /Volumes/4TB disconnected).
+            if saved.hasPrefix("/Volumes/") {
+                let parts = saved.split(separator: "/")
+                if parts.count >= 2 {
+                    let mountPoint = "/\(parts[0])/\(parts[1])"
+                    if !fm.fileExists(atPath: mountPoint) { return fallback }
+                }
+            }
+            return URL(fileURLWithPath: saved, isDirectory: true)
         }
 
-        if let savedOut = UserDefaults.standard.string(forKey: "outputDirectory") {
-            self.outputDirectory = URL(fileURLWithPath: savedOut, isDirectory: true)
-        } else {
-            self.outputDirectory = pics.appendingPathComponent("AI Generated", isDirectory: true)
-        }
-
-        if let savedWP = UserDefaults.standard.string(forKey: "wallpaperDirectory") {
-            self.wallpaperDirectory = URL(fileURLWithPath: savedWP, isDirectory: true)
-        } else {
-            self.wallpaperDirectory = pics.appendingPathComponent("24H Wallpapers", isDirectory: true)
-        }
-
-        if let savedStills = UserDefaults.standard.string(forKey: "stillsDirectory") {
-            self.stillsDirectory = URL(fileURLWithPath: savedStills, isDirectory: true)
-        } else {
-            self.stillsDirectory = pics.appendingPathComponent("24H Wallpapers Stills", isDirectory: true)
-        }
+        self.cacheDirectory = resolveSavedDir(key: "cacheDirectory", fallback: ModelStore.defaultCacheDirectory())
+        self.outputDirectory = resolveSavedDir(key: "outputDirectory", fallback: pics.appendingPathComponent("AI Generated", isDirectory: true))
+        self.wallpaperDirectory = resolveSavedDir(key: "wallpaperDirectory", fallback: pics.appendingPathComponent("24H Wallpapers", isDirectory: true))
+        self.stillsDirectory = resolveSavedDir(key: "stillsDirectory", fallback: pics.appendingPathComponent("24H Wallpapers Stills", isDirectory: true))
+        self.videoDirectory = resolveSavedDir(key: "videoDirectory", fallback: fm.homeDirectoryForCurrentUser.appendingPathComponent("Movies/ImgFlow Videos", isDirectory: true))
 
         if UserDefaults.standard.object(forKey: "lowRAMMode") != nil {
             self.lowRAMMode = UserDefaults.standard.bool(forKey: "lowRAMMode")
@@ -238,6 +273,19 @@ final class AppState {
         refreshGallery()
     }
 
+    private var trimmedHFToken: String? {
+        let t = hfTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    private var isSetupBusy: Bool {
+        isInstallingEngine || isInstallingVideoEngine || downloadingModelKey != nil
+    }
+
+    var hasFinishedJobs: Bool {
+        jobs.contains { $0.status.isTerminal }
+    }
+
     var activeJob: StudioJob? {
         jobs.first {
             if case .running = $0.status { return true }
@@ -257,26 +305,36 @@ final class AppState {
         cachedModels.first(where: { $0.modelKey == model.rawValue })?.isInstalled ?? false
     }
 
+    func isVideoModelInstalled(_ model: VideoModel) -> Bool {
+        cachedModels.first(where: { $0.modelKey == model.rawValue })?.isInstalled ?? false
+    }
+
     func openLightbox(urls: [URL], startAt index: Int = 0) {
-        guard !urls.isEmpty else { return }
-        lightboxURLs = urls
-        lightboxIndex = min(max(0, index), urls.count - 1)
+        let imageOnly = urls.filter { !["mp4", "mov"].contains($0.pathExtension.lowercased()) }
+        guard !imageOnly.isEmpty else { return }
+        lightboxURLs = imageOnly
+        lightboxIndex = min(max(0, index), imageOnly.count - 1)
         showLightbox = true
     }
 
     func refreshEnvironment() {
-        engineLocation = EngineRunner.locateEngine()
-        externalMFluxWarning = isProcessingQueue ? nil : EngineRunner.detectExternalMFluxProcess()
+        envRefreshTask?.cancel()
         let root = cacheDirectory
         let store = modelStore
-        Task.detached(priority: .utility) {
-            let models = store.scanInstalledModels(in: root)
-            let bytes = store.totalCacheSize(in: root)
-            let free = store.freeDiskSpaceBytes(at: root)
+        let busy = isProcessingQueue
+        envRefreshTask = Task.detached(priority: .utility) {
+            let imgEng = EngineRunner.locateEngine()
+            let vidEng = VideoRunner.locateVideoEngine()
+            let extWarn = busy ? nil : EngineRunner.detectExternalMFluxProcess()
+            let summary = store.scanCache(in: root)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                self.cachedModels = models
-                self.totalCacheSizeBytes = bytes
-                self.freeDiskBytes = free
+                self.engineLocation = imgEng
+                self.videoEngineLocation = vidEng
+                self.externalMFluxWarning = extWarn
+                self.cachedModels = summary.models
+                self.totalCacheSizeBytes = summary.totalCacheBytes
+                self.freeDiskBytes = summary.freeDiskBytes
             }
         }
     }
@@ -302,120 +360,116 @@ final class AppState {
 
     func saveHFToken() {
         do {
-            try modelStore.saveHFToken(hfTokenInput)
-            hfTokenSaved = !hfTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let clean = hfTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            hfTokenInput = clean
+            try modelStore.saveHFToken(clean)
+            hfTokenSaved = !clean.isEmpty
             showBanner(hfTokenSaved ? "Hugging Face token saved securely in Keychain." : "Hugging Face token cleared.")
         } catch {
             showBanner("Failed to save Keychain token: \(error.localizedDescription)")
         }
     }
 
+    private func appendInstallLog(_ line: String) {
+        engineInstallLog.append(line)
+        if engineInstallLog.count > 200 {
+            engineInstallLog.removeFirst()
+        }
+    }
+
+    private func isCancelledError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if case EngineError.cancelled = error { return true }
+        if case VideoEngineError.cancelled = error { return true }
+        return false
+    }
+
     func installOrUpdateEngine() {
-        guard !isInstallingEngine else { return }
+        guard !isSetupBusy else { return }
         isInstallingEngine = true
         engineInstallLog = ["Starting self-contained MLX + mflux runtime setup..."]
         let runner = self.setupRunner
-        Task {
+        setupTask = Task {
             do {
                 let bin = try await runner.installOrUpdateEngine { line in
-                    Task { @MainActor in
-                        self.engineInstallLog.append(line)
-                        if self.engineInstallLog.count > 200 {
-                            self.engineInstallLog.removeFirst()
-                        }
-                    }
+                    Task { @MainActor in self.appendInstallLog(line) }
                 }
-                self.engineInstallLog.append("Installed cleanly at \(bin.path)")
+                self.appendInstallLog("Installed cleanly at \(bin.path)")
                 self.isInstallingEngine = false
                 self.refreshEnvironment()
                 self.showBanner("MLX Engine installed and ready.")
             } catch {
-                self.engineInstallLog.append("ERROR: \(error.localizedDescription)")
                 self.isInstallingEngine = false
-                self.showBanner("Engine setup failed: \(error.localizedDescription)")
+                if self.isCancelledError(error) {
+                    self.showBanner("Engine install cancelled.")
+                } else {
+                    self.appendInstallLog("ERROR: \(error.localizedDescription)")
+                    self.showBanner("Engine setup failed: \(error.localizedDescription)")
+                }
             }
         }
     }
 
-    /// True 1-click zero-Terminal onboarding: installs Python + MLX + mflux via bundled uv,
-    /// downloads a RAM-matched starter AI model (and optional SeedVR2 upscaler), and runs an MLX health check.
     func runFullAutomaticSetup(starterModel: GenerationModel, alsoDownloadUpscaler: Bool) {
-        guard !isInstallingEngine, downloadingModelKey == nil else { return }
+        guard !isSetupBusy else { return }
         isInstallingEngine = true
         setupStepIndex = 1
         setupStatusMessage = "Installing self-contained Python 3.12 + Apple MLX engine…"
         engineInstallLog = ["Step 1/3: Checking / installing local MLX engine via bundled uv…"]
         let runner = self.setupRunner
         let cacheRoot = self.cacheDirectory
-        let token = self.hfTokenInput.isEmpty ? nil : self.hfTokenInput
+        let token = self.trimmedHFToken
         let quant = self.hardware.defaultQuantization()
         let upscaler: UpscalerModel = self.hardware.memoryGB >= 32 ? .seedvr2_7b : .seedvr2_3b
 
-        Task {
+        setupTask = Task {
             do {
-                // Step 1: Install engine if not already installed
                 if !EngineRunner.locateEngine().isReady {
                     let bin = try await runner.installOrUpdateEngine { line in
-                        Task { @MainActor in
-                            self.engineInstallLog.append(line)
-                            if self.engineInstallLog.count > 200 { self.engineInstallLog.removeFirst() }
-                        }
+                        Task { @MainActor in self.appendInstallLog(line) }
                     }
-                    self.engineInstallLog.append("Engine installed at \(bin.path)")
+                    self.appendInstallLog("Engine installed at \(bin.path)")
                 } else {
-                    self.engineInstallLog.append("MLX Engine already ready.")
+                    self.appendInstallLog("MLX Engine already ready.")
                 }
+                try Task.checkCancellation()
                 self.engineLocation = EngineRunner.locateEngine()
 
-                // Step 2: Download starter model
                 self.setupStepIndex = 2
                 self.downloadingModelKey = starterModel.rawValue
                 self.modelDownloadProgress = 0.02
                 self.setupStatusMessage = "Downloading \(starterModel.shortName) (\(quant.shortLabel))…"
-                self.engineInstallLog.append("Step 2/3: Downloading \(starterModel.displayName)…")
+                self.appendInstallLog("Step 2/3: Downloading \(starterModel.displayName)…")
                 try await runner.downloadModel(
                     modelKey: starterModel.rawValue,
                     quantize: quant,
                     cacheRoot: cacheRoot,
                     hfToken: token,
-                    onLine: { line in
-                        Task { @MainActor in
-                            self.engineInstallLog.append(line)
-                            if self.engineInstallLog.count > 200 { self.engineInstallLog.removeFirst() }
-                        }
-                    },
-                    onProgress: { p in
-                        Task { @MainActor in self.modelDownloadProgress = p }
-                    }
+                    onLine: { line in Task { @MainActor in self.appendInstallLog(line) } },
+                    onProgress: { p in Task { @MainActor in self.modelDownloadProgress = p } }
                 )
+                try Task.checkCancellation()
 
                 if alsoDownloadUpscaler {
                     self.downloadingModelKey = upscaler.rawValue
                     self.modelDownloadProgress = 0.02
                     self.setupStatusMessage = "Downloading \(upscaler.displayName)…"
-                    self.engineInstallLog.append("Downloading super-resolution upscaler \(upscaler.rawValue)…")
+                    self.appendInstallLog("Downloading super-resolution upscaler \(upscaler.rawValue)…")
                     try await runner.downloadModel(
                         modelKey: upscaler.rawValue,
                         quantize: quant,
                         cacheRoot: cacheRoot,
                         hfToken: token,
-                        onLine: { line in
-                            Task { @MainActor in
-                                self.engineInstallLog.append(line)
-                                if self.engineInstallLog.count > 200 { self.engineInstallLog.removeFirst() }
-                            }
-                        },
-                        onProgress: { p in
-                            Task { @MainActor in self.modelDownloadProgress = p }
-                        }
+                        onLine: { line in Task { @MainActor in self.appendInstallLog(line) } },
+                        onProgress: { p in Task { @MainActor in self.modelDownloadProgress = p } }
                     )
+                    try Task.checkCancellation()
                 }
 
-                // Step 3: Verify MLX runtime boots cleanly
                 self.downloadingModelKey = nil
                 self.setupStepIndex = 3
                 self.setupStatusMessage = "Verifying Apple Silicon MLX runtime…"
-                self.engineInstallLog.append("Step 3/3: Running MLX runtime self-check…")
+                self.appendInstallLog("Step 3/3: Running MLX runtime self-check…")
                 try await runner.verifyEngineHealth()
 
                 self.genModel = starterModel
@@ -426,71 +480,108 @@ final class AppState {
                 self.wpUseSeedVR2 = alsoDownloadUpscaler
                 self.setupStepIndex = 4
                 self.setupStatusMessage = "All set! Everything is installed and verified."
-                self.engineInstallLog.append("✓ Setup complete. Ready to generate locally.")
+                self.appendInstallLog("✓ Setup complete. Ready to generate locally.")
                 self.isInstallingEngine = false
                 self.refreshEnvironment()
                 self.showBanner("Setup complete! ImgFlow Studio is ready.")
-            } catch EngineError.cancelled {
-                self.downloadingModelKey = nil
-                self.isInstallingEngine = false
-                self.setupStepIndex = 0
-                self.setupStatusMessage = "Setup cancelled."
-                self.showBanner("Setup cancelled.")
             } catch {
                 self.downloadingModelKey = nil
                 self.isInstallingEngine = false
                 self.setupStepIndex = 0
-                self.setupStatusMessage = "Setup failed: \(error.localizedDescription)"
-                self.engineInstallLog.append("ERROR: \(error.localizedDescription)")
-                self.showBanner("Setup failed: \(error.localizedDescription)")
+                if self.isCancelledError(error) {
+                    self.setupStatusMessage = "Setup cancelled."
+                    self.showBanner("Setup cancelled.")
+                } else {
+                    self.setupStatusMessage = "Setup failed: \(error.localizedDescription)"
+                    self.appendInstallLog("ERROR: \(error.localizedDescription)")
+                    self.showBanner("Setup failed: \(error.localizedDescription)")
+                }
             }
         }
     }
 
-    func downloadModel(modelKey: String, displayName: String) {
-        guard downloadingModelKey == nil, !isInstallingEngine else { return }
+    func installOrUpdateVideoEngine() {
+        guard !isSetupBusy else { return }
+        isInstallingVideoEngine = true
+        engineInstallLog = ["Installing self-contained MLX Video Engine (LTX-2 + Wan 2.2) via bundled uv…"]
+        let vr = self.videoSetupRunner
+        setupTask = Task {
+            do {
+                let bin = try await vr.installOrUpdateVideoEngine { line in
+                    Task { @MainActor in self.appendInstallLog(line) }
+                }
+                try Task.checkCancellation()
+                try await vr.verifyVideoEngineHealth()
+                self.appendInstallLog("MLX Video Engine verified at \(bin.path)")
+                self.isInstallingVideoEngine = false
+                self.refreshEnvironment()
+                self.showBanner("MLX Video Engine installed and ready (LTX-2 + Wan 2.2).")
+            } catch {
+                self.isInstallingVideoEngine = false
+                if self.isCancelledError(error) {
+                    self.showBanner("Video engine install cancelled.")
+                } else {
+                    self.appendInstallLog("ERROR: \(error.localizedDescription)")
+                    self.showBanner("Video engine setup failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func downloadModel(modelKey: String, displayName: String, isVideo: Bool = false) {
+        guard !isSetupBusy else { return }
         downloadingModelKey = modelKey
         modelDownloadProgress = 0.02
         engineInstallLog = ["Downloading \(displayName)…"]
         let runner = self.setupRunner
+        let vr = self.videoSetupRunner
         let cacheRoot = self.cacheDirectory
-        let token = self.hfTokenInput.isEmpty ? nil : self.hfTokenInput
+        let token = self.trimmedHFToken
         let quant = self.genQuantize
 
-        Task {
+        setupTask = Task {
             do {
-                try await runner.downloadModel(
-                    modelKey: modelKey,
-                    quantize: quant,
-                    cacheRoot: cacheRoot,
-                    hfToken: token,
-                    onLine: { line in
-                        Task { @MainActor in
-                            self.engineInstallLog.append(line)
-                            if self.engineInstallLog.count > 200 { self.engineInstallLog.removeFirst() }
-                        }
-                    },
-                    onProgress: { p in
-                        Task { @MainActor in self.modelDownloadProgress = p }
-                    }
-                )
+                if isVideo, let vm = VideoModel(rawValue: modelKey) {
+                    _ = try await vr.downloadVideoModel(
+                        repoID: vm.defaultHuggingFaceRepo,
+                        cacheRoot: cacheRoot,
+                        hfToken: token,
+                        onLine: { line in Task { @MainActor in self.appendInstallLog(line) } },
+                        onProgress: { p in Task { @MainActor in self.modelDownloadProgress = p } }
+                    )
+                } else {
+                    try await runner.downloadModel(
+                        modelKey: modelKey,
+                        quantize: quant,
+                        cacheRoot: cacheRoot,
+                        hfToken: token,
+                        onLine: { line in Task { @MainActor in self.appendInstallLog(line) } },
+                        onProgress: { p in Task { @MainActor in self.modelDownloadProgress = p } }
+                    )
+                }
                 self.downloadingModelKey = nil
                 self.modelDownloadProgress = 1.0
                 self.refreshEnvironment()
                 self.showBanner("Downloaded \(displayName) cleanly.")
-            } catch EngineError.cancelled {
-                self.downloadingModelKey = nil
-                self.showBanner("Cancelled download for \(displayName).")
             } catch {
                 self.downloadingModelKey = nil
-                self.showBanner("Download failed: \(error.localizedDescription)")
+                if self.isCancelledError(error) {
+                    self.showBanner("Cancelled download for \(displayName).")
+                } else {
+                    self.showBanner("Download failed: \(error.localizedDescription)")
+                }
             }
         }
     }
 
     func cancelModelDownload() {
+        setupTask?.cancel()
         let runner = self.setupRunner
-        Task { await runner.cancelCurrent() }
+        let vr = self.videoSetupRunner
+        Task {
+            await runner.cancelCurrent()
+            await vr.cancelCurrent()
+        }
     }
 
     // MARK: - Prompt Presets & Modifiers
@@ -546,6 +637,25 @@ final class AppState {
 
     // MARK: - Enqueue Actions
 
+    private func clampImageDim(_ v: Int) -> Int {
+        min(8192, max(256, v))
+    }
+
+    private func clampVideoDim(_ v: Int) -> Int {
+        min(1920, max(256, v))
+    }
+
+    func sanitizeSceneName(_ raw: String) -> String {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: "..", with: "-")
+        let trimmedDots = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        return trimmedDots.isEmpty ? "Dynamic Scene" : String(trimmedDots.prefix(96))
+    }
+
     func enqueueGenerate() {
         let trimmed = genPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -554,8 +664,8 @@ final class AppState {
             negativePrompt: genNegativePrompt.trimmingCharacters(in: .whitespacesAndNewlines),
             model: genModel,
             preset: genPreset,
-            customWidth: genCustomWidth,
-            customHeight: genCustomHeight,
+            customWidth: clampImageDim(genCustomWidth),
+            customHeight: clampImageDim(genCustomHeight),
             quantize: genQuantize,
             steps: genSteps,
             guidance: genGuidance,
@@ -571,7 +681,6 @@ final class AppState {
             seedVR2Resolution: genSeedVR2Res,
             seedVR2Softness: genSeedVR2Softness,
             outputFormat: genFormat,
-            jpegQuality: genJpegQuality,
             outputDirectory: outputDirectory
         )
         enqueueJob(.generate(req))
@@ -580,24 +689,23 @@ final class AppState {
     func enqueueEdit() {
         let trimmed = editPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !editReferenceImages.isEmpty else { return }
+        let effectiveSeedVR2Res = editPreset == .custom ? editSeedVR2Res : editPreset.seedVR2ShortSide
         let req = EditRequest(
             referenceImages: Array(editReferenceImages.prefix(10)),
             prompt: trimmed,
             model: editModel.supportsEdit ? editModel : .flux3Klein,
             preset: editPreset,
-            customWidth: editCustomWidth,
-            customHeight: editCustomHeight,
+            customWidth: clampImageDim(editCustomWidth),
+            customHeight: clampImageDim(editCustomHeight),
             quantize: editQuantize,
             steps: editSteps,
             guidance: editGuidance,
             seed: Int(editSeedText.trimmingCharacters(in: .whitespaces)),
-            loras: editLoRAs,
             lowRAM: lowRAMMode,
             liveStepPreview: editLiveStepPreview,
             useSeedVR2: editUseSeedVR2,
             upscalerModel: editUpscalerModel,
-            seedVR2Resolution: editSeedVR2Res,
-            seedVR2Softness: editSeedVR2Softness,
+            seedVR2Resolution: effectiveSeedVR2Res,
             outputFormat: editFormat,
             outputDirectory: outputDirectory
         )
@@ -612,8 +720,8 @@ final class AppState {
             quantize: upscaleQuantize,
             targetShortSide: upscaleShortSide,
             softness: upscaleSoftness,
-            exactWidth: upscaleExactFit ? upscaleExactWidth : nil,
-            exactHeight: upscaleExactFit ? upscaleExactHeight : nil,
+            exactWidth: upscaleExactFit ? clampImageDim(upscaleExactWidth) : nil,
+            exactHeight: upscaleExactFit ? clampImageDim(upscaleExactHeight) : nil,
             seed: nil,
             lowRAM: lowRAMMode,
             outputFormat: upscaleFormat,
@@ -623,17 +731,17 @@ final class AppState {
     }
 
     func enqueueWallpaper() {
-        let name = wpSceneName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = sanitizeSceneName(wpSceneName)
         let desc = wpBaseDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !desc.isEmpty else { return }
+        guard !wpSceneName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !desc.isEmpty else { return }
         let req = WallpaperRequest(
             sceneName: name,
             baseDescription: desc,
             model: wpModel.supportsEdit ? wpModel : .flux3Klein,
             quantize: wpQuantize,
             steps: wpSteps,
-            targetWidth: wpTargetWidth,
-            targetHeight: wpTargetHeight,
+            targetWidth: clampImageDim(wpTargetWidth),
+            targetHeight: clampImageDim(wpTargetHeight),
             phaseCount: wpPhaseCount,
             dawnMood: wpDawnMood,
             sunsetMood: wpSunsetMood,
@@ -650,6 +758,57 @@ final class AppState {
         enqueueJob(.wallpaper(req))
     }
 
+    func applyVideoStarterRecipe(_ recipe: VideoStarterRecipe) {
+        vidPrompt = recipe.prompt
+        vidModel = recipe.model
+        vidSteps = recipe.model.defaultSteps
+        vidCFGScale = recipe.model.defaultGuidance
+        vidEnableAudio = recipe.enableAudio
+        if recipe.model == .ltx2Distilled {
+            vidLTXPipeline = .distilled
+        } else if recipe.model == .ltx2Dev {
+            vidLTXPipeline = .devTwoStage
+        }
+        showBanner("Loaded video recipe: \(recipe.title)")
+    }
+
+    func enqueueVideo() {
+        let trimmed = vidPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if vidModel.requiresStartImage && vidStartImage == nil {
+            showBanner("\(vidModel.shortName) requires a Start Frame image (drop one or switch to Wan 2.2 5B / LTX-2).")
+            return
+        }
+        let dims = vidAspectPreset == .custom ? (clampVideoDim(vidCustomWidth), clampVideoDim(vidCustomHeight)) : vidAspectPreset.dimensions
+        let req = VideoRequest(
+            prompt: trimmed,
+            negativePrompt: vidNegativePrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: vidModel,
+            ltxPipeline: vidLTXPipeline,
+            wanScheduler: vidWanScheduler,
+            width: dims.0,
+            height: dims.1,
+            numFrames: vidNumFrames,
+            fps: vidFPS,
+            steps: vidSteps,
+            cfgScale: vidCFGScale,
+            seed: Int(vidSeedText.trimmingCharacters(in: .whitespaces)),
+            enableAudio: vidModel.supportsAudio && vidEnableAudio,
+            enhancePrompt: vidModel.family == .ltx2 && vidEnhancePrompt,
+            startImage: vidStartImage,
+            startImageStrength: vidStartStrength,
+            endImage: vidModel.supportsEndImage ? vidEndImage : nil,
+            endImageStrength: vidEndStrength,
+            tiling: vidTiling,
+            loraPath: vidLoraPath.isEmpty ? nil : vidLoraPath,
+            loraStrength: vidLoraStrength,
+            trimFirstFrames: vidTrimFirstFrames,
+            customModelRepo: vidCustomRepo.isEmpty ? nil : vidCustomRepo,
+            outputDirectory: videoDirectory
+        )
+        enqueueJob(.video(req))
+    }
+
     private func enqueueJob(_ kind: StudioJobKind) {
         let job = StudioJob(kind: kind)
         jobs.insert(job, at: 0)
@@ -657,8 +816,13 @@ final class AppState {
     }
 
     func cancelActiveJob() {
+        activeJobTask?.cancel()
         let runner = self.runner
-        Task { await runner.cancelCurrent() }
+        let vr = self.videoRunner
+        Task {
+            await runner.cancelCurrent()
+            await vr.cancelCurrent()
+        }
     }
 
     func removeQueuedJob(id: UUID) {
@@ -681,8 +845,14 @@ final class AppState {
                 let stem = sourceURL.deletingPathExtension().lastPathComponent
                 let dest = outDir.appendingPathComponent("\(stem)_nobg.png")
                 try proc.removeBackground(source: sourceURL, destination: dest)
+                StudioImageCache.shared.invalidate(url: dest)
                 await MainActor.run {
                     self.latestGeneratedURLs = [dest]
+                    if self.selectedTab == .edit {
+                        self.latestEditedURL = dest
+                    } else if self.selectedTab == .upscale {
+                        self.latestUpscaledURL = dest
+                    }
                     self.refreshGallery()
                     self.showBanner("Saved transparent cutout: \(dest.lastPathComponent)")
                 }
@@ -696,8 +866,13 @@ final class AppState {
 
     func sendToEdit(_ url: URL) {
         if !editReferenceImages.contains(url) {
+            guard editReferenceImages.count < 10 else {
+                showBanner("Edit supports up to 10 reference images. Clear one first.")
+                return
+            }
             editReferenceImages.append(url)
         }
+        latestEditedURL = nil
         selectedTab = .edit
     }
 
@@ -705,6 +880,12 @@ final class AppState {
         upscaleInputURL = url
         latestUpscaledURL = nil
         selectedTab = .upscale
+    }
+
+    func sendToVideo(_ url: URL) {
+        vidStartImage = url
+        selectedTab = .video
+        showBanner("Loaded \(url.lastPathComponent) as Start Frame in Video Studio.")
     }
 
     func reuseMetadata(from item: GalleryItem) {
@@ -725,6 +906,21 @@ final class AppState {
         showBanner("Restored full recipe (prompt, seed, model, steps) into Generate.")
     }
 
+    private func purgeDeletedURL(_ url: URL) {
+        StudioImageCache.shared.invalidate(url: url)
+        latestGeneratedURLs.removeAll { $0 == url }
+        if latestEditedURL == url { latestEditedURL = nil }
+        if latestUpscaledURL == url { latestUpscaledURL = nil }
+        if latestWallpaperHEIC == url { latestWallpaperHEIC = nil }
+        latestWallpaperStills.removeAll { $0 == url }
+        if latestVideoURL == url { latestVideoURL = nil }
+        editReferenceImages.removeAll { $0 == url }
+        if genInitImage == url { genInitImage = nil }
+        if upscaleInputURL == url { upscaleInputURL = nil }
+        if vidStartImage == url { vidStartImage = nil }
+        if vidEndImage == url { vidEndImage = nil }
+    }
+
     func trashGalleryItem(_ item: GalleryItem) {
         NSWorkspace.shared.recycle([item.url]) { _, error in
             Task { @MainActor in
@@ -732,6 +928,7 @@ final class AppState {
                     self.showBanner("Could not move to Trash: \(error.localizedDescription)")
                 } else {
                     self.galleryItems.removeAll { $0.id == item.id }
+                    self.purgeDeletedURL(item.url)
                     self.showBanner("Moved \(item.title) to Trash.")
                 }
             }
@@ -776,36 +973,47 @@ final class AppState {
     }
 
     func copyImageToClipboard(_ url: URL) {
-        if let img = NSImage(contentsOf: url) {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([img])
-            showBanner("Copied image to clipboard.")
+        Task.detached(priority: .userInitiated) {
+            let img = NSImage(contentsOf: url)
+            await MainActor.run {
+                guard let img else {
+                    self.showBanner("Could not copy image (file unreadable).")
+                    return
+                }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([img])
+                self.showBanner("Copied image to clipboard.")
+            }
         }
     }
 
     func showBanner(_ message: String) {
+        bannerTask?.cancel()
         statusBanner = message
-        Task {
-            try? await Task.sleep(for: .seconds(4.5))
-            if self.statusBanner == message {
+        bannerTask = Task {
+            do {
+                try await Task.sleep(for: .seconds(4.5))
+                guard !Task.isCancelled else { return }
                 self.statusBanner = nil
-            }
+            } catch {}
         }
     }
 
     // MARK: - Gallery Scanner
 
     func refreshGallery() {
-        guard !isScanningGallery else { return }
+        galleryScanTask?.cancel()
         isScanningGallery = true
         let outDir = outputDirectory
         let wpDir = wallpaperDirectory
+        let vidDir = videoDirectory
         let proc = processor
 
-        Task.detached(priority: .utility) {
+        galleryScanTask = Task.detached(priority: .utility) {
             var collected: [GalleryItem] = []
             let fm = FileManager.default
-            let exts: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff"]
+            let imgExts: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff"]
+            let vidExts: Set<String> = ["mp4", "mov"]
 
             func scan(_ dir: URL, category: GalleryCategory) {
                 guard let files = try? fm.contentsOfDirectory(
@@ -813,27 +1021,48 @@ final class AppState {
                     includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey],
                     options: [.skipsHiddenFiles]
                 ) else { return }
-                for f in files where exts.contains(f.pathExtension.lowercased()) {
+                for f in files {
+                    if Task.isCancelled { return }
+                    let ext = f.pathExtension.lowercased()
                     guard let vals = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
                           vals.isRegularFile == true else { continue }
-                    let info = proc.inspectImage(at: f)
-                    collected.append(GalleryItem(
-                        url: f,
-                        title: f.deletingPathExtension().lastPathComponent,
-                        category: category,
-                        modifiedAt: vals.contentModificationDate ?? .distantPast,
-                        fileSizeBytes: Int64(vals.fileSize ?? 0),
-                        pixelWidth: info.width,
-                        pixelHeight: info.height,
-                        frameCount: info.frameCount,
-                        isDynamicHEIC: info.isDynamicHEIC,
-                        metadata: info.metadata
-                    ))
+                    if category == .videos, vidExts.contains(ext) {
+                        collected.append(GalleryItem(
+                            url: f,
+                            title: f.deletingPathExtension().lastPathComponent,
+                            category: .videos,
+                            modifiedAt: vals.contentModificationDate ?? .distantPast,
+                            fileSizeBytes: Int64(vals.fileSize ?? 0),
+                            pixelWidth: 0,
+                            pixelHeight: 0,
+                            frameCount: 1,
+                            isDynamicHEIC: false,
+                            isVideo: true,
+                            metadata: MFluxMetadata()
+                        ))
+                    } else if category != .videos, imgExts.contains(ext) {
+                        let info = proc.inspectImage(at: f)
+                        collected.append(GalleryItem(
+                            url: f,
+                            title: f.deletingPathExtension().lastPathComponent,
+                            category: category,
+                            modifiedAt: vals.contentModificationDate ?? .distantPast,
+                            fileSizeBytes: Int64(vals.fileSize ?? 0),
+                            pixelWidth: info.width,
+                            pixelHeight: info.height,
+                            frameCount: info.frameCount,
+                            isDynamicHEIC: info.isDynamicHEIC,
+                            isVideo: false,
+                            metadata: info.metadata
+                        ))
+                    }
                 }
             }
 
             scan(outDir, category: .generated)
+            scan(vidDir, category: .videos)
             scan(wpDir, category: .wallpapers)
+            guard !Task.isCancelled else { return }
             collected.sort { $0.modifiedAt > $1.modifiedAt }
 
             await MainActor.run {
@@ -849,15 +1078,18 @@ final class AppState {
         guard !isProcessingQueue else { return }
         guard let nextIdx = jobs.lastIndex(where: { $0.status == .queued }) else { return }
         isProcessingQueue = true
+        // Mark running synchronously so removeQueuedJob cannot race before the Task begins.
+        jobs[nextIdx].status = .running(stage: "Starting…", progress: 0.0)
         let jobID = jobs[nextIdx].id
         let kind = jobs[nextIdx].kind
         let cacheRoot = cacheDirectory
-        let hfToken = hfTokenInput.isEmpty ? nil : hfTokenInput
+        let hfToken = trimmedHFToken
 
-        Task {
+        activeJobTask = Task {
             await executeJob(id: jobID, kind: kind, cacheRoot: cacheRoot, hfToken: hfToken)
             self.liveStepPreviewURL = nil
             self.isProcessingQueue = false
+            self.activeJobTask = nil
             try? self.libraryStore.saveHistory(self.jobs)
             self.refreshGallery()
             self.refreshEnvironment()
@@ -867,6 +1099,8 @@ final class AppState {
 
     private func updateJob(id: UUID, stage: String, progress: Double) {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
+            // Never allow late async progress callbacks to overwrite a finished/cancelled/failed job.
+            guard !jobs[idx].status.isTerminal else { return }
             jobs[idx].status = .running(stage: stage, progress: progress)
         }
     }
@@ -899,7 +1133,12 @@ final class AppState {
                 outputs = [heic]
                 latestWallpaperHEIC = heic
                 latestWallpaperStills = stills
+            case .video(let req):
+                let mp4 = try await runVideoJob(id: id, req: req, cacheRoot: cacheRoot, hfToken: hfToken)
+                outputs = [mp4]
+                latestVideoURL = mp4
             }
+            for u in outputs { StudioImageCache.shared.invalidate(url: u) }
             if let idx = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[idx].status = .completed(outputs)
                 jobs[idx].durationSeconds = Date().timeIntervalSince(start)
@@ -908,22 +1147,20 @@ final class AppState {
                 NSSound(named: NSSound.Name("Glass"))?.play()
             }
             showBanner("Completed: \(kind.title)")
-        } catch EngineError.cancelled {
-            if let idx = jobs.firstIndex(where: { $0.id == id }) {
-                jobs[idx].status = .cancelled
-                jobs[idx].durationSeconds = Date().timeIntervalSince(start)
-            }
-            showBanner("Cancelled: \(kind.title)")
         } catch {
             if let idx = jobs.firstIndex(where: { $0.id == id }) {
-                jobs[idx].status = .failed(error.localizedDescription)
                 jobs[idx].durationSeconds = Date().timeIntervalSince(start)
+                if isCancelledError(error) {
+                    jobs[idx].status = .cancelled
+                    showBanner("Cancelled: \(kind.title)")
+                } else {
+                    jobs[idx].status = .failed(error.localizedDescription)
+                    showBanner("Failed: \(error.localizedDescription)")
+                }
             }
-            showBanner("Failed: \(error.localizedDescription)")
         }
     }
 
-    /// Uses single-process multi-seed batching (`--seed s1 s2 ... --output raw_{seed}.png`) so multi-GB model weights load only ONCE per batch.
     private func runGenerateJob(id: UUID, req: GenerationRequest, cacheRoot: URL, hfToken: String?) async throws -> [URL] {
         let fm = FileManager.default
         try fm.createDirectory(at: req.outputDirectory, withIntermediateDirectories: true)
@@ -948,7 +1185,7 @@ final class AppState {
             ? tempDir.appendingPathComponent("raw_{seed}.png").path
             : tempDir.appendingPathComponent("raw_\(baseSeed).png").path
 
-        let args = await runner.buildGenerateArguments(
+        let args = runner.buildGenerateArguments(
             request: req,
             width: baseW,
             height: baseH,
@@ -960,10 +1197,14 @@ final class AppState {
         updateJob(id: id, stage: "\(req.model.shortName)\(batchSuffix)", progress: 0.02)
 
         let genWeight = req.useSeedVR2 ? 0.68 : 0.96
+        let stepActive = StepFlag()
         var stepHandler: (@Sendable (URL) -> Void)?
         if stepDir != nil {
             stepHandler = { url in
-                Task { @MainActor in self.liveStepPreviewURL = url }
+                guard stepActive.isActive else { return }
+                Task { @MainActor in
+                    if stepActive.isActive { self.liveStepPreviewURL = url }
+                }
             }
         }
         try await runner.runGenerate(
@@ -978,10 +1219,14 @@ final class AppState {
                 Task { @MainActor in self.updateJob(id: id, stage: "\(req.model.shortName)\(batchSuffix)", progress: 0.02 + p * genWeight) }
             }
         )
+        stepActive.stop()
+        liveStepPreviewURL = nil
 
         let slug = slugify(req.prompt)
+        let proc = self.processor
         var outputs: [URL] = []
         for (idx, curSeed) in seeds.enumerated() {
+            try Task.checkCancellation()
             let rawURL = tempDir.appendingPathComponent("raw_\(curSeed).png")
             guard fm.fileExists(atPath: rawURL.path) else { continue }
             let finalURL = req.outputDirectory.appendingPathComponent("\(slug)_\(curSeed).\(req.outputFormat.rawValue)")
@@ -1008,19 +1253,26 @@ final class AppState {
                         Task { @MainActor in self.updateJob(id: id, stage: label, progress: min(0.99, prog)) }
                     }
                 )
-                try processor.resizeAndExport(
-                    source: upURL,
-                    destination: finalURL,
-                    targetWidth: finalW,
-                    targetHeight: finalH,
-                    format: req.outputFormat,
-                    quality: req.jpegQuality,
-                    preserveMetadataFrom: rawURL
-                )
+                try await Task.detached(priority: .userInitiated) {
+                    try proc.resizeAndExport(
+                        source: upURL,
+                        destination: finalURL,
+                        targetWidth: finalW,
+                        targetHeight: finalH,
+                        format: req.outputFormat,
+                        quality: req.jpegQuality,
+                        preserveMetadataFrom: rawURL
+                    )
+                }.value
             } else {
-                try processor.convertImage(source: rawURL, destination: finalURL, format: req.outputFormat, quality: req.jpegQuality)
+                try await Task.detached(priority: .userInitiated) {
+                    try proc.convertImage(source: rawURL, destination: finalURL, format: req.outputFormat, quality: req.jpegQuality)
+                }.value
             }
             outputs.append(finalURL)
+        }
+        guard !outputs.isEmpty else {
+            throw EngineError.processFailed(0, "No output images were produced by \(req.model.shortName).")
         }
         return outputs
     }
@@ -1044,7 +1296,7 @@ final class AppState {
 
         let seed = req.seed ?? Int.random(in: 1000...999_999)
         let rawURL = tempDir.appendingPathComponent("edited.png")
-        let args = await runner.buildEditArguments(
+        let args = runner.buildEditArguments(
             request: req,
             width: baseW,
             height: baseH,
@@ -1054,10 +1306,14 @@ final class AppState {
         )
 
         updateJob(id: id, stage: "\(req.model.shortName) Edit", progress: 0.05)
+        let stepActive = StepFlag()
         var editStepHandler: (@Sendable (URL) -> Void)?
         if stepDir != nil {
             editStepHandler = { url in
-                Task { @MainActor in self.liveStepPreviewURL = url }
+                guard stepActive.isActive else { return }
+                Task { @MainActor in
+                    if stepActive.isActive { self.liveStepPreviewURL = url }
+                }
             }
         }
         try await runner.runEdit(
@@ -1069,17 +1325,21 @@ final class AppState {
             onStepImage: editStepHandler,
             onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
             onProgress: { p in
-                let frac = req.useSeedVR2 ? p * 0.72 : p
+                let frac = req.useSeedVR2 ? (0.05 + p * 0.67) : (0.05 + p * 0.92)
                 Task { @MainActor in self.updateJob(id: id, stage: "\(req.model.shortName) Edit", progress: frac) }
             }
         )
+        stepActive.stop()
+        liveStepPreviewURL = nil
+        try Task.checkCancellation()
 
         let stem = req.referenceImages.first?.deletingPathExtension().lastPathComponent ?? "edit"
         let finalURL = req.outputDirectory.appendingPathComponent("\(slugify(stem))_edit_\(seed).\(req.outputFormat.rawValue)")
+        let proc = self.processor
 
         if req.useSeedVR2 {
             let upURL = tempDir.appendingPathComponent("edited_up.png")
-            updateJob(id: id, stage: "SeedVR2 Upscale", progress: 0.76)
+            updateJob(id: id, stage: "SeedVR2 Upscale", progress: 0.72)
             try await runner.runSeedVR2Upscale(
                 upscaler: req.upscalerModel,
                 quantize: req.quantize,
@@ -1096,16 +1356,20 @@ final class AppState {
                     Task { @MainActor in self.updateJob(id: id, stage: "SeedVR2 Upscale", progress: 0.72 + p * 0.26) }
                 }
             )
-            try processor.resizeAndExport(
-                source: upURL,
-                destination: finalURL,
-                targetWidth: finalW,
-                targetHeight: finalH,
-                format: req.outputFormat,
-                preserveMetadataFrom: rawURL
-            )
+            try await Task.detached(priority: .userInitiated) {
+                try proc.resizeAndExport(
+                    source: upURL,
+                    destination: finalURL,
+                    targetWidth: finalW,
+                    targetHeight: finalH,
+                    format: req.outputFormat,
+                    preserveMetadataFrom: rawURL
+                )
+            }.value
         } else {
-            try processor.convertImage(source: rawURL, destination: finalURL, format: req.outputFormat)
+            try await Task.detached(priority: .userInitiated) {
+                try proc.convertImage(source: rawURL, destination: finalURL, format: req.outputFormat)
+            }.value
         }
         return [finalURL]
     }
@@ -1137,21 +1401,26 @@ final class AppState {
                 Task { @MainActor in self.updateJob(id: id, stage: "SeedVR2 Diffusion Upscale", progress: 0.1 + p * 0.85) }
             }
         )
+        try Task.checkCancellation()
 
         let stem = req.inputImage.deletingPathExtension().lastPathComponent
         let finalURL = req.outputDirectory.appendingPathComponent("\(slugify(stem))_upscaled_\(seed).\(req.outputFormat.rawValue)")
-        if let ew = req.exactWidth, let eh = req.exactHeight {
-            try processor.resizeAndExport(source: rawUp, destination: finalURL, targetWidth: ew, targetHeight: eh, format: req.outputFormat, preserveMetadataFrom: req.inputImage)
-        } else {
-            try processor.convertImage(source: rawUp, destination: finalURL, format: req.outputFormat)
-        }
+        let proc = self.processor
+        try await Task.detached(priority: .userInitiated) {
+            if let ew = req.exactWidth, let eh = req.exactHeight {
+                try proc.resizeAndExport(source: rawUp, destination: finalURL, targetWidth: ew, targetHeight: eh, format: req.outputFormat, preserveMetadataFrom: req.inputImage)
+            } else {
+                try proc.convertImage(source: rawUp, destination: finalURL, format: req.outputFormat)
+            }
+        }.value
         return [finalURL]
     }
 
     private func runWallpaperJob(id: UUID, req: WallpaperRequest, cacheRoot: URL, hfToken: String?) async throws -> (URL, [URL]) {
         let fm = FileManager.default
+        let safeScene = sanitizeSceneName(req.sceneName)
         try fm.createDirectory(at: req.wallpaperDirectory, withIntermediateDirectories: true)
-        let sceneStillsDir = req.stillsDirectory.appendingPathComponent(req.sceneName, isDirectory: true)
+        let sceneStillsDir = req.stillsDirectory.appendingPathComponent(safeScene, isDirectory: true)
         try fm.createDirectory(at: sceneStillsDir, withIntermediateDirectories: true)
         let tempDir = fm.temporaryDirectory.appendingPathComponent("imgflow_wp_\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1210,12 +1479,14 @@ final class AppState {
         )
         completedUnits += 1.0
 
+        let proc = self.processor
         var packedFrames: [(url: URL, timeFraction: Double)] = []
         var stillURLs: [URL] = []
         var lightIdx = 1
         let darkIdx = phases.count - 1
 
         for (i, phase) in phases.enumerated() {
+            try Task.checkCancellation()
             let phaseRaw: URL
             if phase.isDayBase {
                 lightIdx = i
@@ -1252,7 +1523,8 @@ final class AppState {
                 completedUnits += 1.0
             }
 
-            let stillURL = sceneStillsDir.appendingPathComponent("\(req.sceneName) - \(phase.label).jpg")
+            try Task.checkCancellation()
+            let stillURL = sceneStillsDir.appendingPathComponent("\(safeScene) - \(phase.label).jpg")
             if req.useSeedVR2 {
                 let upURL = tempDir.appendingPathComponent("phase_\(i)_up.png")
                 let stage = "SeedVR2 Upscaling \(phase.label)"
@@ -1275,26 +1547,73 @@ final class AppState {
                         Task { @MainActor in self.updateJob(id: id, stage: stage, progress: prog) }
                     }
                 )
-                try processor.resizeAndExport(source: upURL, destination: stillURL, targetWidth: req.targetWidth, targetHeight: req.targetHeight, format: .jpeg, quality: 0.93, preserveMetadataFrom: phaseRaw)
+                try await Task.detached(priority: .userInitiated) {
+                    try proc.resizeAndExport(source: upURL, destination: stillURL, targetWidth: req.targetWidth, targetHeight: req.targetHeight, format: .jpeg, quality: 0.93, preserveMetadataFrom: phaseRaw)
+                }.value
                 completedUnits += 1.0
             } else {
-                try processor.resizeAndExport(source: phaseRaw, destination: stillURL, targetWidth: req.targetWidth, targetHeight: req.targetHeight, format: .jpeg, quality: 0.93, preserveMetadataFrom: phaseRaw)
+                try await Task.detached(priority: .userInitiated) {
+                    try proc.resizeAndExport(source: phaseRaw, destination: stillURL, targetWidth: req.targetWidth, targetHeight: req.targetHeight, format: .jpeg, quality: 0.93, preserveMetadataFrom: phaseRaw)
+                }.value
             }
             stillURLs.append(stillURL)
             packedFrames.append((url: stillURL, timeFraction: phase.timeFraction))
         }
 
+        try Task.checkCancellation()
         updateJob(id: id, stage: "Packing native macOS Dynamic .heic", progress: 0.96)
-        let heicURL = req.wallpaperDirectory.appendingPathComponent("\(req.sceneName).heic")
-        try processor.buildDynamicHEIC(frames: packedFrames, lightIndex: lightIdx, darkIndex: darkIdx, outputURL: heicURL)
-
-        if req.syncToSystemSettings {
-            _ = try? processor.syncWallpapersToSystemSettings(wallpaperDir: req.wallpaperDirectory, reopenSettings: false)
-        }
-        if req.applyImmediately {
-            try? processor.applyDesktopWallpaper(url: heicURL)
-        }
+        let heicURL = req.wallpaperDirectory.appendingPathComponent("\(safeScene).heic")
+        let framesToPack = packedFrames
+        let finalLight = lightIdx
+        let finalDark = darkIdx
+        try await Task.detached(priority: .userInitiated) {
+            try proc.buildDynamicHEIC(frames: framesToPack, lightIndex: finalLight, darkIndex: finalDark, outputURL: heicURL)
+            if req.syncToSystemSettings {
+                _ = try? proc.syncWallpapersToSystemSettings(wallpaperDir: req.wallpaperDirectory, reopenSettings: false)
+            }
+            if req.applyImmediately {
+                try? proc.applyDesktopWallpaper(url: heicURL)
+            }
+        }.value
         return (heicURL, stillURLs)
+    }
+
+    private func runVideoJob(id: UUID, req: VideoRequest, cacheRoot: URL, hfToken: String?) async throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: req.outputDirectory, withIntermediateDirectories: true)
+        let seed = req.seed ?? Int.random(in: 1000...999_999)
+        let slug = slugify(req.prompt)
+        let outURL = req.outputDirectory.appendingPathComponent("\(slug)_\(req.model.rawValue)_\(seed).mp4")
+
+        final class StageBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var stage: String
+            init(_ s: String) { self.stage = s }
+            func set(_ s: String) { lock.lock(); stage = s; lock.unlock() }
+            func get() -> String { lock.lock(); defer { lock.unlock() }; return stage }
+        }
+        let stageBox = StageBox("Starting \(req.model.shortName)…")
+        updateJob(id: id, stage: stageBox.get(), progress: 0.02)
+
+        try await videoRunner.runVideoGeneration(
+            request: req,
+            seed: seed,
+            outputPath: outURL,
+            cacheRoot: cacheRoot,
+            hfToken: hfToken,
+            onStage: { stage in
+                stageBox.set(stage)
+                Task { @MainActor in self.updateJob(id: id, stage: stage, progress: 0.05) }
+            },
+            onLine: { line in
+                Task { @MainActor in self.appendJobLog(id: id, line: line) }
+            },
+            onProgress: { p in
+                let curStage = stageBox.get()
+                Task { @MainActor in self.updateJob(id: id, stage: curStage, progress: max(0.05, min(0.99, p))) }
+            }
+        )
+        return outURL
     }
 
     private func slugify(_ text: String) -> String {
@@ -1303,4 +1622,11 @@ final class AppState {
         let joined = words.joined(separator: "-")
         return joined.isEmpty ? "imgflow" : String(joined.prefix(44))
     }
+}
+
+private final class StepFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
+    func stop() { lock.lock(); active = false; lock.unlock() }
 }

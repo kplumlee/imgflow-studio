@@ -1,8 +1,16 @@
 import SwiftUI
 import AppKit
+import ImgFlowCore
+
+final class ImgFlowAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        ProcessRegistry.shared.terminateAllNow()
+    }
+}
 
 @main
 struct ImgFlowStudioApp: App {
+    @NSApplicationDelegateAdaptor(ImgFlowAppDelegate.self) private var appDelegate
     @State private var state = AppState()
 
     init() {
@@ -28,10 +36,12 @@ struct ImgFlowStudioApp: App {
                     .keyboardShortcut("3", modifiers: .command)
                 Button("24H Wallpaper Tab") { state.selectedTab = .wallpaper }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("Gallery Tab") { state.selectedTab = .gallery }
+                Button("Video Studio Tab") { state.selectedTab = .video }
                     .keyboardShortcut("5", modifiers: .command)
-                Button("Queue & Models Tab") { state.selectedTab = .queueAndModels }
+                Button("Gallery Tab") { state.selectedTab = .gallery }
                     .keyboardShortcut("6", modifiers: .command)
+                Button("Queue & Models Tab") { state.selectedTab = .queueAndModels }
+                    .keyboardShortcut("7", modifiers: .command)
                 Divider()
                 Button("Refresh Gallery & Models") {
                     state.refreshEnvironment()

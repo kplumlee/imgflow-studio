@@ -62,8 +62,7 @@ public struct StepProgressParser: Sendable {
 }
 
 public actor EngineRunner {
-    private var activeProcess: Process?
-    private var isCancelRequested = false
+    private var activeProcessIDs: Set<UUID> = []
 
     public init() {}
 
@@ -85,6 +84,16 @@ public actor EngineRunner {
         return .missing
     }
 
+    /// Resolves the actual Python interpreter behind the installed `mflux` tool (handles `uv`'s `#!/bin/sh` trampoline in paths with spaces).
+    public static func locatePythonExecutable() -> URL? {
+        StreamingProcessRunner.resolveToolPython(
+            managedRoot: managedEngineRoot(),
+            toolName: "mflux",
+            binDir: locateEngine().binDirectory,
+            scriptName: "mflux-generate-flux3"
+        )
+    }
+
     public static func bundledUVExecutable() -> URL? {
         let fm = FileManager.default
         if let res = Bundle.main.resourceURL {
@@ -101,27 +110,7 @@ public actor EngineRunner {
         return nil
     }
 
-    /// Locates the Python interpreter powering the installed `mflux` CLI by reading its shebang (works for both bundled managed installs and `~/.local/bin`).
-    public static func locatePythonExecutable() -> URL? {
-        let fm = FileManager.default
-        guard let binDir = locateEngine().binDirectory else { return nil }
-        let scriptURL = binDir.appendingPathComponent("mflux-generate-flux3")
-        if let content = try? String(contentsOf: scriptURL, encoding: .utf8),
-           let firstLine = content.split(separator: "\n", maxSplits: 1).first,
-           firstLine.hasPrefix("#!") {
-            let candidate = String(firstLine.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if fm.isExecutableFile(atPath: candidate) {
-                return URL(fileURLWithPath: candidate)
-            }
-        }
-        let managedPy = managedEngineRoot().appendingPathComponent("tools/mflux/bin/python")
-        if fm.isExecutableFile(atPath: managedPy.path) { return managedPy }
-        let localPy = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/uv/tools/mflux/bin/python")
-        if fm.isExecutableFile(atPath: localPy.path) { return localPy }
-        return nil
-    }
-
-    /// Generates a self-contained Python script that uses mflux's own `PrequantizedResolution` to download the exact quantized weights into `HF_HOME`.
+    /// Generates a safe Python script using `sys.argv[1]` (no string interpolation injection) to download exact pre-quantized weights into `HF_HOME`.
     public static func buildModelDownloadScript(modelKey: String, quantize: QuantizationLevel) -> String {
         let qArg = quantize == .bf16 ? "None" : quantize.rawValue
         let resolutionBlock: String
@@ -143,11 +132,12 @@ public actor EngineRunner {
             """
         }
         return """
+        import sys
         from huggingface_hub import snapshot_download
         from mflux.models.common.config.model_config import ModelConfig
         from mflux.models.common.resolution.prequantized_resolution import PrequantizedResolution
 
-        model_key = \(String(reflecting: modelKey))
+        model_key = sys.argv[1]
         cfg = ModelConfig.from_name(model_key)
         \(resolutionBlock)
 
@@ -157,7 +147,6 @@ public actor EngineRunner {
         """
     }
 
-    /// Pre-downloads a model into `cacheRoot` using mflux's exact pre-quantized Hugging Face resolver.
     public func downloadModel(
         modelKey: String,
         quantize: QuantizationLevel,
@@ -171,21 +160,20 @@ public actor EngineRunner {
         }
         try FileManager.default.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
         let script = Self.buildModelDownloadScript(modelKey: modelKey, quantize: quantize)
-        try await runStreamingProcess(
+        try await runManaged(
             executable: py,
-            arguments: ["-u", "-c", script],
-            environment: makeEnv(cacheRoot: cacheRoot, hfToken: hfToken),
+            arguments: ["-u", "-c", script, modelKey],
+            environment: StreamingProcessRunner.makeEnvironment(cacheRoot: cacheRoot, hfToken: hfToken),
             onLine: onLine,
             onProgress: onProgress
         )
     }
 
-    /// Verifies that the installed MLX engine boots and imports Apple MLX cleanly (0 GPU load).
     public func verifyEngineHealth() async throws {
         guard let py = Self.locatePythonExecutable() else {
             throw EngineError.engineMissing
         }
-        try await runStreamingProcess(
+        try await runManaged(
             executable: py,
             arguments: ["-c", "import mlx.core as mx; import mflux; print('MLX OK:', mx.default_device())"],
             environment: ProcessInfo.processInfo.environment,
@@ -201,23 +189,20 @@ public actor EngineRunner {
         p.arguments = ["-fl", "mflux-generate|mflux-upscale"]
         let pipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = Pipe()
+        p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let lines = out.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
-        return lines.first
+        let out = String(decoding: data, as: UTF8.self)
+        return out.split(separator: "\n").map(String.init).first { !$0.isEmpty }
     }
 
     public func cancelCurrent() {
-        isCancelRequested = true
-        if let p = activeProcess, p.isRunning {
-            p.terminate()
+        for id in activeProcessIDs {
+            ProcessRegistry.shared.terminate(id: id)
         }
     }
 
-    /// Installs or upgrades `mflux` into `~/Library/Application Support/ImgFlow Studio/engine` using the bundled `uv` binary.
-    /// Zero Homebrew, zero Python, zero Terminal required on shared Macs.
     public func installOrUpdateEngine(
         onLog: @escaping @Sendable (String) -> Void
     ) async throws -> URL {
@@ -225,36 +210,20 @@ public actor EngineRunner {
             throw EngineError.uvMissing
         }
         let root = Self.managedEngineRoot()
-        let binDir = root.appendingPathComponent("bin", isDirectory: true)
-        let toolDir = root.appendingPathComponent("tools", isDirectory: true)
-        let pythonDir = root.appendingPathComponent("python", isDirectory: true)
-        let cacheDir = root.appendingPathComponent("uv-cache", isDirectory: true)
-        let fm = FileManager.default
-        for d in [root, binDir, toolDir, pythonDir, cacheDir] {
-            try fm.createDirectory(at: d, withIntermediateDirectories: true)
-        }
-
-        var env = ProcessInfo.processInfo.environment
-        env["UV_TOOL_BIN_DIR"] = binDir.path
-        env["UV_TOOL_DIR"] = toolDir.path
-        env["UV_PYTHON_INSTALL_DIR"] = pythonDir.path
-        env["UV_CACHE_DIR"] = cacheDir.path
-
+        let (binDir, env) = try StreamingProcessRunner.uvToolEnvironment(root: root)
         onLog("Installing self-contained Python 3.12 + MLX + mflux runtime into \(root.path)...")
-        try await runStreamingProcess(
+        try await runManaged(
             executable: uv,
             arguments: ["tool", "install", "--upgrade", "--python", "3.12", "mflux"],
             environment: env,
-            onLine: { line in onLog(line) },
+            onLine: onLog,
             onProgress: { _ in }
         )
         return binDir
     }
 
     /// Builds exact capability-filtered arguments for `mflux-generate-*`.
-    /// Supports single-process multi-seed batching (`seeds.count > 1` with `outputTemplate` containing `{seed}`),
-    /// modern `--lora path scale` stacking, img2img, `--low-ram`, and `--stepwise-image-output-dir`.
-    public func buildGenerateArguments(
+    public nonisolated func buildGenerateArguments(
         request: GenerationRequest,
         width: Int,
         height: Int,
@@ -282,8 +251,11 @@ public actor EngineRunner {
             args += ["--guidance", String(format: "%.2f", request.guidance)]
         }
         if request.model.supportsLoRA {
-            for lora in request.loras where lora.isEnabled && !lora.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                args += ["--lora", lora.path, String(format: "%.2f", lora.scale)]
+            for lora in request.loras where lora.isEnabled {
+                let cleanPath = lora.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanPath.isEmpty {
+                    args += ["--lora", cleanPath, String(format: "%.2f", lora.scale)]
+                }
             }
         }
         if request.model.supportsImg2Img, let initImg = request.initImage {
@@ -302,7 +274,7 @@ public actor EngineRunner {
     }
 
     /// Builds exact capability-filtered arguments for `mflux-generate-*-edit`.
-    public func buildEditArguments(
+    public nonisolated func buildEditArguments(
         request: EditRequest,
         width: Int,
         height: Int,
@@ -327,8 +299,11 @@ public actor EngineRunner {
             args += ["--guidance", String(format: "%.2f", request.guidance)]
         }
         if request.model.supportsLoRA {
-            for lora in request.loras where lora.isEnabled && !lora.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                args += ["--lora", lora.path, String(format: "%.2f", lora.scale)]
+            for lora in request.loras where lora.isEnabled {
+                let cleanPath = lora.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanPath.isEmpty {
+                    args += ["--lora", cleanPath, String(format: "%.2f", lora.scale)]
+                }
             }
         }
         if request.lowRAM {
@@ -351,10 +326,10 @@ public actor EngineRunner {
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
         let exe = try resolveExecutable(named: model.generateExecutable)
-        try await runStreamingProcess(
+        try await runManaged(
             executable: exe,
             arguments: arguments,
-            environment: makeEnv(cacheRoot: cacheRoot, hfToken: hfToken),
+            environment: StreamingProcessRunner.makeEnvironment(cacheRoot: cacheRoot, hfToken: hfToken),
             stepwiseDir: stepwiseDir,
             onStepImage: onStepImage,
             onLine: onLine,
@@ -376,10 +351,10 @@ public actor EngineRunner {
             throw EngineError.executableMissing("\(model.displayName) does not support reference editing")
         }
         let exe = try resolveExecutable(named: editName)
-        try await runStreamingProcess(
+        try await runManaged(
             executable: exe,
             arguments: arguments,
-            environment: makeEnv(cacheRoot: cacheRoot, hfToken: hfToken),
+            environment: StreamingProcessRunner.makeEnvironment(cacheRoot: cacheRoot, hfToken: hfToken),
             stepwiseDir: stepwiseDir,
             onStepImage: onStepImage,
             onLine: onLine,
@@ -416,10 +391,10 @@ public actor EngineRunner {
         if lowRAM {
             args += ["--low-ram", "--vae-tiling"]
         }
-        try await runStreamingProcess(
+        try await runManaged(
             executable: exe,
             arguments: args,
-            environment: makeEnv(cacheRoot: cacheRoot, hfToken: hfToken),
+            environment: StreamingProcessRunner.makeEnvironment(cacheRoot: cacheRoot, hfToken: hfToken),
             onLine: onLine,
             onProgress: onProgress
         )
@@ -436,17 +411,7 @@ public actor EngineRunner {
         return url
     }
 
-    private func makeEnv(cacheRoot: URL, hfToken: String?) -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
-        env["HF_HOME"] = cacheRoot.path
-        env["PYTHONUNBUFFERED"] = "1"
-        if let token = hfToken, !token.isEmpty {
-            env["HF_TOKEN"] = token
-        }
-        return env
-    }
-
-    private func runStreamingProcess(
+    private func runManaged(
         executable: URL,
         arguments: [String],
         environment: [String: String],
@@ -455,99 +420,32 @@ public actor EngineRunner {
         onLine: @escaping @Sendable (String) -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        isCancelRequested = false
-        let proc = Process()
-        proc.executableURL = executable
-        proc.arguments = arguments
-        proc.environment = environment
-
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
-        activeProcess = proc
-
-        // Optional lightweight watcher for live step-by-step preview PNGs.
-        var stepWatcher: Task<Void, Never>?
-        if let stepDir = stepwiseDir, let onStepImage {
-            stepWatcher = Task.detached(priority: .utility) {
-                var lastPath: String = ""
-                let fm = FileManager.default
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(350))
-                    guard let files = try? fm.contentsOfDirectory(
-                        at: stepDir,
-                        includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                        options: [.skipsHiddenFiles]
-                    ) else { continue }
-                    let newest = files
-                        .filter { $0.pathExtension.lowercased() == "png" && !$0.lastPathComponent.contains("composite") }
-                        .compactMap { url -> (URL, Date, Int)? in
-                            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                            guard let size = vals?.fileSize, size > 1024 else { return nil }
-                            return (url, vals?.contentModificationDate ?? .distantPast, size)
-                        }
-                        .sorted { $0.1 > $1.1 }
-                        .first
-                    if let hit = newest, hit.0.path != lastPath {
-                        lastPath = hit.0.path
-                        onStepImage(hit.0)
-                    }
+        var trackedID: UUID?
+        defer {
+            if let id = trackedID { activeProcessIDs.remove(id) }
+        }
+        do {
+            try await StreamingProcessRunner.run(
+                executable: executable,
+                arguments: arguments,
+                environment: environment,
+                stepwiseDir: stepwiseDir,
+                onStepImage: onStepImage,
+                onLine: onLine,
+                onProgress: onProgress,
+                onRegisterProcess: { id in
+                    Task { await self.trackProcess(id) }
                 }
-            }
-        }
-        defer { stepWatcher?.cancel() }
-
-        final class LineAccumulator: @unchecked Sendable {
-            private let lock = NSLock()
-            var lastLines: [String] = []
-            func append(_ line: String) {
-                lock.lock()
-                lastLines.append(line)
-                if lastLines.count > 16 { lastLines.removeFirst() }
-                lock.unlock()
-            }
-            func tailSummary() -> String {
-                lock.lock()
-                defer { lock.unlock() }
-                return lastLines.suffix(4).joined(separator: " | ")
-            }
-        }
-        let acc = LineAccumulator()
-
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-            let rawLines = chunk.replacingOccurrences(of: "\r", with: "\n").split(separator: "\n", omittingEmptySubsequences: true)
-            for sub in rawLines {
-                let line = String(sub).trimmingCharacters(in: .whitespaces)
-                guard !line.isEmpty else { continue }
-                acc.append(line)
-                onLine(line)
-                if let p = StepProgressParser.parseProgress(from: line) {
-                    onProgress(p)
-                }
-            }
-        }
-
-        let exitCode: Int32 = try await withCheckedThrowingContinuation { cont in
-            proc.terminationHandler = { finished in
-                pipe.fileHandleForReading.readabilityHandler = nil
-                cont.resume(returning: finished.terminationStatus)
-            }
-            do {
-                try proc.run()
-            } catch {
-                pipe.fileHandleForReading.readabilityHandler = nil
-                cont.resume(throwing: error)
-            }
-        }
-
-        activeProcess = nil
-        if isCancelRequested {
+            )
+        } catch StreamingProcessError.cancelled {
             throw EngineError.cancelled
+        } catch StreamingProcessError.exited(let code, let detail) {
+            throw EngineError.processFailed(code, detail)
         }
-        if exitCode != 0 {
-            throw EngineError.processFailed(exitCode, acc.tailSummary())
-        }
+        trackedID = nil
+    }
+
+    private func trackProcess(_ id: UUID) {
+        activeProcessIDs.insert(id)
     }
 }
