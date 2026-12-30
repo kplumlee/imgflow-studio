@@ -40,8 +40,8 @@ struct UpscaleView: View {
 
                         HStack {
                             Text("Target Short Side: \(s.upscaleShortSide)px")
-                                .font(.callout)
-                                .frame(width: 170, alignment: .leading)
+                                .font(.callout.monospacedDigit())
+                                .frame(width: 174, alignment: .leading)
                             Slider(value: Binding(
                                 get: { Double(s.upscaleShortSide) },
                                 set: { s.upscaleShortSide = Int(($0 / 64.0).rounded()) * 64 }
@@ -50,8 +50,8 @@ struct UpscaleView: View {
 
                         HStack {
                             Text(String(format: "Softness: %.2f", s.upscaleSoftness))
-                                .font(.callout)
-                                .frame(width: 170, alignment: .leading)
+                                .font(.callout.monospacedDigit())
+                                .frame(width: 174, alignment: .leading)
                             Slider(value: $s.upscaleSoftness, in: 0.0...1.0, step: 0.05)
                         }
 
@@ -85,19 +85,33 @@ struct UpscaleView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
+                    .keyboardShortcut(.return, modifiers: .command)
                     .disabled(s.upscaleInputURL == nil || !s.engineLocation.isReady)
+
+                    if let src = s.upscaleInputURL {
+                        Button {
+                            state.removeBackground(from: src)
+                        } label: {
+                            Label("Instant Remove Background (Apple Vision)", systemImage: "person.and.background.dotted")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.regular)
+                    }
                 }
                 .padding(18)
             }
-            .frame(minWidth: 380, idealWidth: 420, maxWidth: 480)
+            .frame(minWidth: 390, idealWidth: 430, maxWidth: 490)
 
             VStack(spacing: 12) {
                 if let before = state.upscaleInputURL, let after = state.latestUpscaledURL {
                     BeforeAfterSlider(beforeURL: before, afterURL: after)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    HStack {
-                        Text(after.lastPathComponent).font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Text(after.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
+                        Button("Zoom") { state.openLightbox(urls: [after, before], startAt: 0) }
+                        Button("Remove BG") { state.removeBackground(from: after) }
+                        Button("Export…") { state.exportSheetURL = after }
                         Button("Copy") { state.copyImageToClipboard(after) }
                         Button("Set Desktop") { state.applyDesktop(after) }
                         Button("Finder") { state.revealInFinder(after) }
@@ -106,13 +120,16 @@ struct UpscaleView: View {
                 } else if let input = state.upscaleInputURL {
                     AsyncDiskImage(url: input)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
+                        .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 12))
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .onTapGesture(count: 2) {
+                            state.openLightbox(urls: [input], startAt: 0)
+                        }
                 } else {
                     ContentUnavailableView(
                         "Drop Any Image to Super-Resolve",
                         systemImage: "sparkles.tv",
-                        description: Text("SeedVR2-7B diffusion upscaling adds genuine photographic detail to low-res photos, screenshots, and renders.")
+                        description: Text("SeedVR2-7B diffusion upscaling adds real photographic detail to low-res photos, renders, and screenshots — or isolate subjects instantly with Apple Vision.")
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

@@ -4,14 +4,15 @@ import ImgFlowCore
 struct QueueAndModelsView: View {
     @Environment(AppState.self) private var state
     @State private var showInstallLog = false
+    @State private var pendingDeleteModel: CachedModelStatus? = nil
 
     var body: some View {
         @Bindable var s = state
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // MARK: - Live Queue
+                // MARK: - Live Queue & History
                 HStack {
-                    Text("GPU Job Queue")
+                    Text("GPU Job Queue & History")
                         .font(.title2.bold())
                     Spacer()
                     if state.activeJob != nil {
@@ -43,7 +44,7 @@ struct QueueAndModelsView: View {
                 }
 
                 if state.jobs.isEmpty {
-                    Text("No jobs in queue. Start a Generate, Edit, Upscale, or 24H Wallpaper job from the sidebar.")
+                    Text("No jobs yet. Start a Generate, Edit, Upscale, or 24H Wallpaper job from the sidebar.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .padding(14)
@@ -52,36 +53,44 @@ struct QueueAndModelsView: View {
                 } else {
                     VStack(spacing: 10) {
                         ForEach(state.jobs) { job in
-                            JobRowCard(job: job, onRemove: { state.removeQueuedJob(id: job.id) }, onReveal: { state.revealInFinder($0) })
+                            JobRowCard(
+                                job: job,
+                                onRemove: { state.removeQueuedJob(id: job.id) },
+                                onReveal: { state.revealInFinder($0) },
+                                onInspect: { state.openLightbox(urls: $0) }
+                            )
                         }
                     }
                 }
 
                 Divider()
 
-                // MARK: - Self-Contained MLX Engine Setup (for sharing!)
-                Text("MLX Engine & Model Storage")
+                // MARK: - Hardware, Engine & Runtime Settings
+                Text("MLX Engine, Hardware & Storage")
                     .font(.title2.bold())
 
-                StudioSectionCard(title: "Local MLX Runtime") {
+                StudioSectionCard(title: "Apple Silicon Runtime & Performance") {
                     HStack {
                         Circle()
                             .fill(state.engineLocation.isReady ? Color.green : Color.orange)
                             .frame(width: 10, height: 10)
-                        VStack(alignment: .leading) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(state.engineLocation.displayLabel)
                                 .font(.headline)
+                            Text(state.hardware.summaryLabel)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                             if let bin = state.engineLocation.binDirectory {
                                 Text(bin.path)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("Click Install once to set up Python + MLX + mflux automatically using the bundled uv runtime. Zero Terminal or Homebrew required.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
                             }
                         }
                         Spacer()
+                        Button("Setup Wizard…") {
+                            state.showOnboarding = true
+                        }
+                        .controlSize(.regular)
                         Button(state.isInstallingEngine ? "Installing…" : (state.engineLocation.isReady ? "Update Engine" : "Install MLX Engine")) {
                             showInstallLog = true
                             state.installOrUpdateEngine()
@@ -89,6 +98,13 @@ struct QueueAndModelsView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(state.isInstallingEngine)
                     }
+
+                    Divider()
+
+                    Toggle("Low-RAM Mode (--low-ram & tiled VAE where supported — recommended on 16–24 GB Macs)", isOn: $s.lowRAMMode)
+                        .font(.callout)
+                    Toggle("Play subtle completion chime when GPU jobs finish", isOn: $s.playCompletionSound)
+                        .font(.callout)
 
                     if showInstallLog || !state.engineInstallLog.isEmpty {
                         ScrollView {
@@ -132,21 +148,91 @@ struct QueueAndModelsView: View {
                     }
                 }
 
-                // MARK: - Installed Models
-                StudioSectionCard(title: "Models in Cache (\(ByteCountFormatter.string(fromByteCount: state.totalCacheSizeBytes, countStyle: .file)))") {
-                    VStack(spacing: 8) {
+                // MARK: - Saved Prompt Presets
+                if !state.savedPresets.isEmpty {
+                    StudioSectionCard(title: "Saved Prompt Presets (\(state.savedPresets.count))") {
+                        VStack(spacing: 8) {
+                            ForEach(state.savedPresets) { preset in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(preset.name).font(.callout.weight(.medium))
+                                        Text(preset.prompt).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    MetricPill(text: preset.model.shortName)
+                                    Button("Load") {
+                                        state.applySavedPreset(preset)
+                                        state.selectedTab = .generate
+                                    }
+                                    .controlSize(.small)
+                                    Button(role: .destructive) {
+                                        state.deleteSavedPreset(preset)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // MARK: - Model Manager
+                let cacheLabel = ByteCountFormatter.string(fromByteCount: state.totalCacheSizeBytes, countStyle: .file)
+                let freeLabel = state.freeDiskBytes.map { " · \(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)) free" } ?? ""
+                StudioSectionCard(title: "Model Manager (\(cacheLabel) cached\(freeLabel))") {
+                    VStack(spacing: 10) {
                         ForEach(state.cachedModels) { m in
-                            HStack {
+                            HStack(spacing: 10) {
                                 Image(systemName: m.isInstalled ? "checkmark.circle.fill" : "arrow.down.circle")
                                     .foregroundStyle(m.isInstalled ? .green : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(m.name).font(.callout.weight(.medium))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(m.name).font(.callout.weight(.medium))
+                                        MetricPill(text: m.categoryTag, tint: .accentColor)
+                                        MetricPill(
+                                            text: "\(m.recommendedMinRAMGB) GB+",
+                                            tint: state.hardware.memoryGB >= m.recommendedMinRAMGB ? .green : .orange
+                                        )
+                                    }
                                     Text(m.subtitle).font(.caption2).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Text(m.formattedSize)
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(m.isInstalled ? .primary : .secondary)
+                                if state.downloadingModelKey == m.modelKey {
+                                    HStack(spacing: 6) {
+                                        ProgressView(value: state.modelDownloadProgress)
+                                            .frame(width: 72)
+                                        Text("\(Int(state.modelDownloadProgress * 100))%")
+                                            .font(.caption2.monospacedDigit())
+                                        Button("Stop") { state.cancelModelDownload() }
+                                            .controlSize(.mini)
+                                    }
+                                } else if let cachePath = m.cachePath, m.isInstalled {
+                                    Button {
+                                        state.revealInFinder(cachePath)
+                                    } label: {
+                                        Image(systemName: "folder")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Reveal model folder in Finder")
+
+                                    Button(role: .destructive) {
+                                        pendingDeleteModel = m
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Delete cached model files to free disk space")
+                                } else {
+                                    Button("Download") {
+                                        state.downloadModel(modelKey: m.modelKey, displayName: m.name)
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(!state.engineLocation.isReady || state.downloadingModelKey != nil || state.isInstallingEngine)
+                                }
                             }
                             .padding(.vertical, 3)
                         }
@@ -157,6 +243,22 @@ struct QueueAndModelsView: View {
                 }
             }
             .padding(20)
+        }
+        .confirmationDialog(
+            "Delete cached files for \(pendingDeleteModel?.name ?? "") (\(pendingDeleteModel?.formattedSize ?? ""))?",
+            isPresented: Binding(
+                get: { pendingDeleteModel != nil },
+                set: { if !$0 { pendingDeleteModel = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Cached Model", role: .destructive) {
+                if let m = pendingDeleteModel {
+                    state.deleteCachedModel(m)
+                }
+                pendingDeleteModel = nil
+            }
+            Button("Cancel", role: .cancel) { pendingDeleteModel = nil }
         }
     }
 
@@ -181,6 +283,7 @@ private struct JobRowCard: View {
     let job: StudioJob
     let onRemove: () -> Void
     let onReveal: (URL) -> Void
+    let onInspect: ([URL]) -> Void
     @State private var showLog = false
 
     var body: some View {
@@ -195,6 +298,11 @@ private struct JobRowCard: View {
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                 Spacer()
+                if let dur = job.durationSeconds {
+                    Text(String(format: "%.1fs", dur))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 statusLabel
             }
 
@@ -220,6 +328,8 @@ private struct JobRowCard: View {
                         .controlSize(.small)
                 }
                 if case .completed(let urls) = job.status, let first = urls.first {
+                    Button("Inspect") { onInspect(urls) }
+                        .controlSize(.small)
                     Button("Reveal Output") { onReveal(first) }
                         .controlSize(.small)
                 }
@@ -259,7 +369,7 @@ private struct JobRowCard: View {
         case .failed:
             Text("Failed").font(.caption.bold()).foregroundStyle(.red)
         case .cancelled:
-            Text("Cancelled").font(.caption).foregroundStyle(.orange)
+            Text("Cancelled").font(.caption.bold()).foregroundStyle(.orange)
         }
     }
 }

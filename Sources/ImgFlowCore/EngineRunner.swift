@@ -32,9 +32,9 @@ public enum EngineError: LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .engineMissing: return "MLX engine is not installed yet. Click 'Install MLX Engine' in Models & Setup."
+        case .engineMissing: return "MLX engine is not installed yet. Click 'Install MLX Engine' in Queue & Models."
         case .uvMissing: return "Bundled uv runtime was not found inside the application bundle."
-        case .executableMissing(let name): return "Required mflux executable missing: \(name). Try updating the MLX Engine."
+        case .executableMissing(let name): return "Required mflux executable missing: \(name). Update the MLX Engine in Queue & Models."
         case .cancelled: return "Cancelled by user."
         case .processFailed(let code, let detail): return "Engine exited with code \(code): \(detail)"
         }
@@ -42,9 +42,8 @@ public enum EngineError: LocalizedError, Sendable {
 }
 
 public struct StepProgressParser: Sendable {
-    /// Parses tqdm step lines like `50%|█████| 8/16 [00:56<00:56, 7.1s/it]` or `Downloading bytes: ... 45%`
+    /// Parses tqdm step lines like `50%|█████| 8/16 [00:56<00:56, 7.1s/it]` or HF download lines.
     public static func parseProgress(from line: String) -> Double? {
-        // Match `N/M` step fraction inside tqdm output
         if let range = line.range(of: #"\b(\d+)\s*/\s*(\d+)\s*\["#, options: .regularExpression) {
             let token = String(line[range]).replacingOccurrences(of: "[", with: "")
             let parts = token.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }
@@ -52,7 +51,6 @@ public struct StepProgressParser: Sendable {
                 return min(1.0, max(0.0, cur / total))
             }
         }
-        // Fallback percentage like ` 62%|`
         if let range = line.range(of: #"(\d{1,3})%\|"#, options: .regularExpression) {
             let digits = String(line[range]).filter(\.isNumber)
             if let pct = Double(digits) {
@@ -103,6 +101,99 @@ public actor EngineRunner {
         return nil
     }
 
+    /// Locates the Python interpreter powering the installed `mflux` CLI by reading its shebang (works for both bundled managed installs and `~/.local/bin`).
+    public static func locatePythonExecutable() -> URL? {
+        let fm = FileManager.default
+        guard let binDir = locateEngine().binDirectory else { return nil }
+        let scriptURL = binDir.appendingPathComponent("mflux-generate-flux3")
+        if let content = try? String(contentsOf: scriptURL, encoding: .utf8),
+           let firstLine = content.split(separator: "\n", maxSplits: 1).first,
+           firstLine.hasPrefix("#!") {
+            let candidate = String(firstLine.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if fm.isExecutableFile(atPath: candidate) {
+                return URL(fileURLWithPath: candidate)
+            }
+        }
+        let managedPy = managedEngineRoot().appendingPathComponent("tools/mflux/bin/python")
+        if fm.isExecutableFile(atPath: managedPy.path) { return managedPy }
+        let localPy = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/uv/tools/mflux/bin/python")
+        if fm.isExecutableFile(atPath: localPy.path) { return localPy }
+        return nil
+    }
+
+    /// Generates a self-contained Python script that uses mflux's own `PrequantizedResolution` to download the exact quantized weights into `HF_HOME`.
+    public static func buildModelDownloadScript(modelKey: String, quantize: QuantizationLevel) -> String {
+        let qArg = quantize == .bf16 ? "None" : quantize.rawValue
+        let resolutionBlock: String
+        switch modelKey {
+        case "seedvr2-7b":
+            resolutionBlock = """
+            repo = cfg.model_name
+            patterns = ["ema_vae_fp16.safetensors", "seedvr2_ema_7b_fp16.safetensors"]
+            """
+        case "seedvr2-3b":
+            resolutionBlock = """
+            repo = cfg.model_name
+            patterns = ["ema_vae_fp16.safetensors", "seedvr2_ema_3b_fp16.safetensors"]
+            """
+        default:
+            resolutionBlock = """
+            repo = PrequantizedResolution.weights_root(cfg, model_path=None, quantize=\(qArg))
+            patterns = None
+            """
+        }
+        return """
+        from huggingface_hub import snapshot_download
+        from mflux.models.common.config.model_config import ModelConfig
+        from mflux.models.common.resolution.prequantized_resolution import PrequantizedResolution
+
+        model_key = \(String(reflecting: modelKey))
+        cfg = ModelConfig.from_name(model_key)
+        \(resolutionBlock)
+
+        print(f"Downloading {model_key} from {repo}...", flush=True)
+        path = snapshot_download(repo_id=repo, allow_patterns=patterns)
+        print(f"Downloaded cleanly to {path}", flush=True)
+        """
+    }
+
+    /// Pre-downloads a model into `cacheRoot` using mflux's exact pre-quantized Hugging Face resolver.
+    public func downloadModel(
+        modelKey: String,
+        quantize: QuantizationLevel,
+        cacheRoot: URL,
+        hfToken: String?,
+        onLine: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        guard let py = Self.locatePythonExecutable() else {
+            throw EngineError.engineMissing
+        }
+        try FileManager.default.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+        let script = Self.buildModelDownloadScript(modelKey: modelKey, quantize: quantize)
+        try await runStreamingProcess(
+            executable: py,
+            arguments: ["-u", "-c", script],
+            environment: makeEnv(cacheRoot: cacheRoot, hfToken: hfToken),
+            onLine: onLine,
+            onProgress: onProgress
+        )
+    }
+
+    /// Verifies that the installed MLX engine boots and imports Apple MLX cleanly (0 GPU load).
+    public func verifyEngineHealth() async throws {
+        guard let py = Self.locatePythonExecutable() else {
+            throw EngineError.engineMissing
+        }
+        try await runStreamingProcess(
+            executable: py,
+            arguments: ["-c", "import mlx.core as mx; import mflux; print('MLX OK:', mx.default_device())"],
+            environment: ProcessInfo.processInfo.environment,
+            onLine: { _ in },
+            onProgress: { _ in }
+        )
+    }
+
     /// Checks whether another `mflux` process outside this app is actively using the Apple Silicon GPU.
     public static func detectExternalMFluxProcess() -> String? {
         let p = Process()
@@ -149,7 +240,7 @@ public actor EngineRunner {
         env["UV_PYTHON_INSTALL_DIR"] = pythonDir.path
         env["UV_CACHE_DIR"] = cacheDir.path
 
-        onLog("Installing self-contained MLX + mflux runtime into \(root.path)...")
+        onLog("Installing self-contained Python 3.12 + MLX + mflux runtime into \(root.path)...")
         try await runStreamingProcess(
             executable: uv,
             arguments: ["tool", "install", "--upgrade", "--python", "3.12", "mflux"],
@@ -160,31 +251,91 @@ public actor EngineRunner {
         return binDir
     }
 
+    /// Builds exact capability-filtered arguments for `mflux-generate-*`.
+    /// Supports single-process multi-seed batching (`seeds.count > 1` with `outputTemplate` containing `{seed}`),
+    /// modern `--lora path scale` stacking, img2img, `--low-ram`, and `--stepwise-image-output-dir`.
     public func buildGenerateArguments(
         request: GenerationRequest,
         width: Int,
         height: Int,
-        seed: Int,
-        outputPath: URL
+        seeds: [Int],
+        outputTemplate: String,
+        stepwiseDir: URL? = nil
     ) -> [String] {
         var args = [
             "--model", request.model.rawValue,
-            "--quantize", String(request.quantize.rawValue),
+            "--quantize", request.quantize.rawValue,
             "--width", String(width),
             "--height", String(height),
             "--steps", String(request.steps),
-            "--seed", String(seed),
+            "--seed",
+        ] + seeds.map(String.init) + [
             "--prompt", request.prompt,
-            "--output", outputPath.path,
+            "--output", outputTemplate,
         ]
-        if !request.negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            args += ["--negative-prompt", request.negativePrompt]
+
+        let neg = request.negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if request.model.supportsNegativePrompt, !neg.isEmpty {
+            args += ["--negative-prompt", neg]
         }
         if request.model.supportsGuidance {
             args += ["--guidance", String(format: "%.2f", request.guidance)]
         }
-        if let lora = request.loraPath, !lora.isEmpty {
-            args += ["--lora-paths", lora, "--lora-scales", String(format: "%.2f", request.loraScale)]
+        if request.model.supportsLoRA {
+            for lora in request.loras where lora.isEnabled && !lora.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                args += ["--lora", lora.path, String(format: "%.2f", lora.scale)]
+            }
+        }
+        if request.model.supportsImg2Img, let initImg = request.initImage {
+            args += ["--image-path", initImg.path, "--image-strength", String(format: "%.2f", request.initImageStrength)]
+        }
+        if request.lowRAM {
+            args.append("--low-ram")
+            if request.model.supportsVAETiling {
+                args.append("--vae-tiling")
+            }
+        }
+        if let stepDir = stepwiseDir {
+            args += ["--stepwise-image-output-dir", stepDir.path]
+        }
+        return args
+    }
+
+    /// Builds exact capability-filtered arguments for `mflux-generate-*-edit`.
+    public func buildEditArguments(
+        request: EditRequest,
+        width: Int,
+        height: Int,
+        seed: Int,
+        outputPath: URL,
+        stepwiseDir: URL? = nil
+    ) -> [String] {
+        var args = [
+            "--model", request.model.rawValue,
+            "--quantize", request.quantize.rawValue,
+            "--width", String(width),
+            "--height", String(height),
+            "--steps", String(request.steps),
+            "--seed", String(seed),
+            "--image-paths",
+        ] + request.referenceImages.map(\.path) + [
+            "--prompt", request.prompt,
+            "--output", outputPath.path,
+        ]
+
+        if request.model.supportsEditGuidance {
+            args += ["--guidance", String(format: "%.2f", request.guidance)]
+        }
+        if request.model.supportsLoRA {
+            for lora in request.loras where lora.isEnabled && !lora.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                args += ["--lora", lora.path, String(format: "%.2f", lora.scale)]
+            }
+        }
+        if request.lowRAM {
+            args.append("--low-ram")
+        }
+        if let stepDir = stepwiseDir {
+            args += ["--stepwise-image-output-dir", stepDir.path]
         }
         return args
     }
@@ -194,6 +345,8 @@ public actor EngineRunner {
         arguments: [String],
         cacheRoot: URL,
         hfToken: String?,
+        stepwiseDir: URL? = nil,
+        onStepImage: (@Sendable (URL) -> Void)? = nil,
         onLine: @escaping @Sendable (String) -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
@@ -202,6 +355,8 @@ public actor EngineRunner {
             executable: exe,
             arguments: arguments,
             environment: makeEnv(cacheRoot: cacheRoot, hfToken: hfToken),
+            stepwiseDir: stepwiseDir,
+            onStepImage: onStepImage,
             onLine: onLine,
             onProgress: onProgress
         )
@@ -212,6 +367,8 @@ public actor EngineRunner {
         arguments: [String],
         cacheRoot: URL,
         hfToken: String?,
+        stepwiseDir: URL? = nil,
+        onStepImage: (@Sendable (URL) -> Void)? = nil,
         onLine: @escaping @Sendable (String) -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
@@ -223,6 +380,8 @@ public actor EngineRunner {
             executable: exe,
             arguments: arguments,
             environment: makeEnv(cacheRoot: cacheRoot, hfToken: hfToken),
+            stepwiseDir: stepwiseDir,
+            onStepImage: onStepImage,
             onLine: onLine,
             onProgress: onProgress
         )
@@ -235,6 +394,7 @@ public actor EngineRunner {
         targetShortSide: Int,
         softness: Double,
         seed: Int,
+        lowRAM: Bool = false,
         outputPath: URL,
         cacheRoot: URL,
         hfToken: String?,
@@ -244,7 +404,7 @@ public actor EngineRunner {
         let exe = try resolveExecutable(named: "mflux-upscale-seedvr2")
         var args = [
             "--model", upscaler.rawValue,
-            "--quantize", String(quantize.rawValue),
+            "--quantize", quantize.rawValue,
             "--image-path", inputImage.path,
             "--resolution", String(targetShortSide),
             "--seed", String(seed),
@@ -252,6 +412,9 @@ public actor EngineRunner {
         ]
         if softness > 0.001 {
             args += ["--softness", String(format: "%.2f", softness)]
+        }
+        if lowRAM {
+            args += ["--low-ram", "--vae-tiling"]
         }
         try await runStreamingProcess(
             executable: exe,
@@ -287,6 +450,8 @@ public actor EngineRunner {
         executable: URL,
         arguments: [String],
         environment: [String: String],
+        stepwiseDir: URL? = nil,
+        onStepImage: (@Sendable (URL) -> Void)? = nil,
         onLine: @escaping @Sendable (String) -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
@@ -301,13 +466,44 @@ public actor EngineRunner {
         proc.standardError = pipe
         activeProcess = proc
 
+        // Optional lightweight watcher for live step-by-step preview PNGs.
+        var stepWatcher: Task<Void, Never>?
+        if let stepDir = stepwiseDir, let onStepImage {
+            stepWatcher = Task.detached(priority: .utility) {
+                var lastPath: String = ""
+                let fm = FileManager.default
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard let files = try? fm.contentsOfDirectory(
+                        at: stepDir,
+                        includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                        options: [.skipsHiddenFiles]
+                    ) else { continue }
+                    let newest = files
+                        .filter { $0.pathExtension.lowercased() == "png" && !$0.lastPathComponent.contains("composite") }
+                        .compactMap { url -> (URL, Date, Int)? in
+                            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                            guard let size = vals?.fileSize, size > 1024 else { return nil }
+                            return (url, vals?.contentModificationDate ?? .distantPast, size)
+                        }
+                        .sorted { $0.1 > $1.1 }
+                        .first
+                    if let hit = newest, hit.0.path != lastPath {
+                        lastPath = hit.0.path
+                        onStepImage(hit.0)
+                    }
+                }
+            }
+        }
+        defer { stepWatcher?.cancel() }
+
         final class LineAccumulator: @unchecked Sendable {
             private let lock = NSLock()
             var lastLines: [String] = []
             func append(_ line: String) {
                 lock.lock()
                 lastLines.append(line)
-                if lastLines.count > 12 { lastLines.removeFirst() }
+                if lastLines.count > 16 { lastLines.removeFirst() }
                 lock.unlock()
             }
             func tailSummary() -> String {

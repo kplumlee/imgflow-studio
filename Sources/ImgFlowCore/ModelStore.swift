@@ -3,8 +3,11 @@ import Security
 
 public struct CachedModelStatus: Identifiable, Sendable {
     public let id: String
+    public let modelKey: String
     public let name: String
     public let subtitle: String
+    public let categoryTag: String
+    public let recommendedMinRAMGB: Int
     public let isInstalled: Bool
     public let sizeBytes: Int64
     public let cachePath: URL?
@@ -22,9 +25,8 @@ public struct ModelStore: Sendable {
     public init() {}
 
     /// Picks the best default HF model cache directory on this Mac:
-    /// 1. Existing user preference
-    /// 2. `/Volumes/4TB/Models/huggingface` if mounted and present
-    /// 3. `~/Library/Application Support/ImgFlow Studio/Models` (self-contained default for shared Macs)
+    /// 1. `/Volumes/4TB/Models/huggingface` if mounted and present
+    /// 2. `~/Library/Application Support/ImgFlow Studio/Models` (self-contained default for shared Macs)
     public static func defaultCacheDirectory() -> URL {
         let external = URL(fileURLWithPath: "/Volumes/4TB/Models/huggingface", isDirectory: true)
         if FileManager.default.fileExists(atPath: external.path) {
@@ -52,8 +54,11 @@ public struct ModelStore: Sendable {
             let bytes = match.map { directorySize($0) } ?? 0
             results.append(CachedModelStatus(
                 id: "gen:\(model.rawValue)",
+                modelKey: model.rawValue,
                 name: model.displayName,
                 subtitle: model.summary,
+                categoryTag: model.categoryTag,
+                recommendedMinRAMGB: model.recommendedMinRAMGB,
                 isInstalled: bytes > 100_000_000,
                 sizeBytes: bytes,
                 cachePath: match
@@ -65,22 +70,70 @@ public struct ModelStore: Sendable {
                 let lower = dir.lastPathComponent.lowercased()
                 return up.cacheMatchTokens.contains { lower.contains($0.lowercased()) }
             }
-            let bytes = match.map { directorySize($0) } ?? 0
+            let (isPresent, bytes): (Bool, Int64)
+            if let match {
+                let marker = up == .seedvr2_7b ? "7b" : "3b"
+                let hasVariant = containsFilenameToken(marker, in: match)
+                if hasVariant {
+                    let sz = directorySize(match)
+                    isPresent = sz > 100_000_000
+                    bytes = sz
+                } else {
+                    isPresent = false
+                    bytes = 0
+                }
+            } else {
+                isPresent = false
+                bytes = 0
+            }
             results.append(CachedModelStatus(
                 id: "up:\(up.rawValue)",
+                modelKey: up.rawValue,
                 name: up.displayName,
-                subtitle: "Diffusion super-resolution & restoration upscaler.",
-                isInstalled: bytes > 100_000_000,
+                subtitle: "Diffusion super-resolution & fine-texture restoration upscaler.",
+                categoryTag: "Upscaler",
+                recommendedMinRAMGB: up.recommendedMinRAMGB,
+                isInstalled: isPresent,
                 sizeBytes: bytes,
-                cachePath: match
+                cachePath: isPresent ? match : nil
             ))
         }
 
         return results
     }
 
+    /// Safely deletes a cached model directory inside `cacheRoot/hub` to reclaim disk space.
+    public func deleteCachedModel(at modelDir: URL, inside cacheRoot: URL) throws {
+        let canonicalRoot = cacheRoot.appendingPathComponent("hub", isDirectory: true).standardizedFileURL.path
+        let canonicalTarget = modelDir.standardizedFileURL.path
+        guard canonicalTarget.hasPrefix(canonicalRoot + "/"), canonicalTarget != canonicalRoot else {
+            throw NSError(domain: "ImgFlowModelStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Refused to delete path outside Hugging Face hub cache."])
+        }
+        try FileManager.default.removeItem(at: modelDir)
+    }
+
     public func totalCacheSize(in cacheRoot: URL) -> Int64 {
         directorySize(cacheRoot)
+    }
+
+    public func freeDiskSpaceBytes(at url: URL) -> Int64? {
+        let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return vals?.volumeAvailableCapacityForImportantUsage
+    }
+
+    private func containsFilenameToken(_ token: String, in url: URL) -> Bool {
+        let fm = FileManager.default
+        let snapshots = url.appendingPathComponent("snapshots", isDirectory: true)
+        guard let enumerator = fm.enumerator(at: snapshots, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return false
+        }
+        let needle = token.lowercased()
+        for case let fileURL as URL in enumerator {
+            if fileURL.lastPathComponent.lowercased().contains(needle) {
+                return true
+            }
+        }
+        return false
     }
 
     private func directorySize(_ url: URL) -> Int64 {

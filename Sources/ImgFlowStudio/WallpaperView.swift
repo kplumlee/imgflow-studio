@@ -25,7 +25,7 @@ struct WallpaperView: View {
                             .foregroundStyle(.secondary)
                         TextEditor(text: $s.wpBaseDescription)
                             .font(.body)
-                            .frame(minHeight: 80, maxHeight: 130)
+                            .frame(minHeight: 82, maxHeight: 132)
                             .scrollContentBackground(.hidden)
                             .padding(8)
                             .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
@@ -67,13 +67,13 @@ struct WallpaperView: View {
 
                         HStack {
                             Picker("Quant", selection: $s.wpQuantize) {
-                                ForEach(QuantizationLevel.allCases) { q in Text("\(q.rawValue)-bit").tag(q) }
+                                ForEach(QuantizationLevel.allCases) { q in Text(q.shortLabel).tag(q) }
                             }
-                            Text("Steps: \(s.wpSteps)")
+                            Text("Steps: \(s.wpSteps)").monospacedDigit()
                             Stepper("", value: $s.wpSteps, in: 4...32).labelsHidden()
                         }
 
-                        Toggle("Diffusion-Upscale Every Frame with SeedVR2-7B", isOn: $s.wpUseSeedVR2)
+                        Toggle("Diffusion-Upscale Every Frame with SeedVR2", isOn: $s.wpUseSeedVR2)
                         Toggle("Auto-Sync to System Settings → Your Photos", isOn: $s.wpSyncSystemSettings)
                         Toggle("Apply to Desktop Immediately on Finish", isOn: $s.wpApplyImmediately)
                     }
@@ -92,22 +92,21 @@ struct WallpaperView: View {
                     .padding(12)
                     .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
 
-                    HStack {
-                        Button {
-                            state.enqueueWallpaper()
-                        } label: {
-                            Label("Build Native 24H Dynamic .heic", systemImage: "sun.and.horizon.fill")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(
-                            s.wpSceneName.trimmingCharacters(in: .whitespaces).isEmpty ||
-                            s.wpBaseDescription.trimmingCharacters(in: .whitespaces).isEmpty ||
-                            !s.engineLocation.isReady
-                        )
+                    Button {
+                        state.enqueueWallpaper()
+                    } label: {
+                        Label("Build Native 24H Dynamic .heic", systemImage: "sun.and.horizon.fill")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(
+                        s.wpSceneName.trimmingCharacters(in: .whitespaces).isEmpty ||
+                        s.wpBaseDescription.trimmingCharacters(in: .whitespaces).isEmpty ||
+                        !s.engineLocation.isReady
+                    )
 
                     Button("Sync Existing Folder to System Settings…") {
                         state.syncSystemWallpapers(reopen: true)
@@ -119,31 +118,42 @@ struct WallpaperView: View {
             .frame(minWidth: 400, idealWidth: 440, maxWidth: 500)
 
             VStack(spacing: 14) {
-                if !state.latestWallpaperStills.isEmpty {
-                    Text(state.latestWallpaperHEIC?.lastPathComponent ?? "Dynamic Wallpaper Preview")
+                if let heic = state.latestWallpaperHEIC {
+                    Text(heic.lastPathComponent)
                         .font(.headline)
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            ForEach(state.latestWallpaperStills, id: \.self) { url in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(url.deletingPathExtension().lastPathComponent)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                    AsyncDiskImage(url: url)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 170)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                    DynamicWallpaperPlayer(url: heic, height: 280)
+
+                    HStack {
+                        Button("Set as Desktop Wallpaper") { state.applyDesktop(heic) }
+                            .buttonStyle(.borderedProminent)
+                        Button("Zoom Stills") {
+                            state.openLightbox(urls: state.latestWallpaperStills.isEmpty ? [heic] : state.latestWallpaperStills)
+                        }
+                        Button("Reveal .heic in Finder") { state.revealInFinder(heic) }
+                    }
+
+                    if !state.latestWallpaperStills.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(Array(state.latestWallpaperStills.enumerated()), id: \.offset) { idx, url in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        AsyncDiskImage(url: url, contentMode: .fill, maxPixelSize: 380)
+                                            .frame(width: 190, height: 84)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            .onTapGesture {
+                                                state.openLightbox(urls: state.latestWallpaperStills, startAt: idx)
+                                            }
+                                        Text(url.deletingPathExtension().lastPathComponent)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                         }
                     }
-                    if let heic = state.latestWallpaperHEIC {
-                        HStack {
-                            Button("Set as Desktop Wallpaper") { state.applyDesktop(heic) }
-                                .buttonStyle(.borderedProminent)
-                            Button("Reveal .heic in Finder") { state.revealInFinder(heic) }
-                        }
-                    }
+                    Spacer()
                 } else {
                     ContentUnavailableView(
                         "Native macOS 24-Hour Dynamic Wallpapers",

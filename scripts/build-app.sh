@@ -8,7 +8,7 @@ BUNDLE_ID="com.kplumlee.imgflowstudio"
 EXECUTABLE="ImgFlowStudio"
 ENTITLEMENTS="ImgFlowStudio.entitlements"
 INSTALL_DIR="/Applications"
-VERSION="1.0.0"
+VERSION="2.0.0"
 
 DO_INSTALL=false
 DO_DMG=false

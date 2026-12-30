@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
 import AppKit
 
 public enum ImageProcessorError: LocalizedError, Sendable {
@@ -12,6 +13,7 @@ public enum ImageProcessorError: LocalizedError, Sendable {
     case metadataFailed
     case writeFailed(URL)
     case systemSyncFailed(String)
+    case noForegroundSubject
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +23,7 @@ public enum ImageProcessorError: LocalizedError, Sendable {
         case .metadataFailed: return "Failed to encode Apple h24 Dynamic Wallpaper XMP metadata."
         case .writeFailed(let u): return "Failed to write image: \(u.path)"
         case .systemSyncFailed(let m): return "Wallpaper sync failed: \(m)"
+        case .noForegroundSubject: return "Apple Vision could not isolate a distinct foreground subject in this image."
         }
     }
 }
@@ -28,7 +31,7 @@ public enum ImageProcessorError: LocalizedError, Sendable {
 public struct ImageProcessor: Sendable {
     public init() {}
 
-    /// High-quality Lanczos scale + center-crop to exact target dimensions, saved in PNG/JPEG/HEIC.
+    /// High-quality Lanczos scale + center-crop to exact target dimensions, saved in PNG/JPEG/HEIC/TIFF.
     public func resizeAndExport(
         source: URL,
         destination: URL,
@@ -47,36 +50,88 @@ public struct ImageProcessor: Sendable {
         let dstW = Double(targetWidth)
         let dstH = Double(targetHeight)
 
-        let scale = max(dstW / srcW, dstH / srcH)
-        let ciImage = CIImage(cgImage: cgSource)
+        let finalCG: CGImage
+        if cgSource.width == targetWidth && cgSource.height == targetHeight {
+            finalCG = cgSource
+        } else {
+            let scale = max(dstW / srcW, dstH / srcH)
+            let ciImage = CIImage(cgImage: cgSource)
 
-        guard let lanczos = CIFilter(name: "CILanczosScaleTransform") else {
-            throw ImageProcessorError.renderFailed("CILanczosScaleTransform unavailable")
+            guard let lanczos = CIFilter(name: "CILanczosScaleTransform") else {
+                throw ImageProcessorError.renderFailed("CILanczosScaleTransform unavailable")
+            }
+            lanczos.setValue(ciImage, forKey: kCIInputImageKey)
+            lanczos.setValue(scale, forKey: kCIInputScaleKey)
+            lanczos.setValue(1.0, forKey: kCIInputAspectRatioKey)
+
+            guard let scaled = lanczos.outputImage else {
+                throw ImageProcessorError.renderFailed("Lanczos output nil")
+            }
+
+            let scaledRect = scaled.extent
+            let cropX = scaledRect.origin.x + (scaledRect.width - dstW) / 2.0
+            let cropY = scaledRect.origin.y + (scaledRect.height - dstH) / 2.0
+            let cropRect = CGRect(x: cropX.rounded(), y: cropY.rounded(), width: dstW, height: dstH)
+
+            let context = CIContext(options: [.useSoftwareRenderer: false])
+            guard let rasterized = context.createCGImage(scaled, from: cropRect) else {
+                throw ImageProcessorError.renderFailed("Failed to rasterize cropped image")
+            }
+            finalCG = rasterized
         }
-        lanczos.setValue(ciImage, forKey: kCIInputImageKey)
-        lanczos.setValue(scale, forKey: kCIInputScaleKey)
-        lanczos.setValue(1.0, forKey: kCIInputAspectRatioKey)
 
-        guard let scaled = lanczos.outputImage else {
-            throw ImageProcessorError.renderFailed("Lanczos output nil")
+        try writeCGImage(finalCG, to: destination, format: format, quality: quality, preserveMetadataFrom: preserveMetadataFrom)
+    }
+
+    /// Exports an image directly to another format without resizing.
+    public func convertImage(source: URL, destination: URL, format: OutputImageFormat, quality: Double = 0.94) throws {
+        guard let cg = loadCGImage(from: source) else {
+            throw ImageProcessorError.unreadableImage(source)
+        }
+        try writeCGImage(cg, to: destination, format: format, quality: quality, preserveMetadataFrom: source)
+    }
+
+    /// Zero-download, Neural-Engine foreground cutout using macOS Apple Vision. Outputs a transparent PNG.
+    public func removeBackground(source: URL, destination: URL) throws {
+        guard let cgSource = loadCGImage(from: source) else {
+            throw ImageProcessorError.unreadableImage(source)
+        }
+        let ciSource = CIImage(cgImage: cgSource)
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(ciImage: ciSource, options: [:])
+        try handler.perform([request])
+
+        guard let obs = request.results?.first, !obs.allInstances.isEmpty else {
+            throw ImageProcessorError.noForegroundSubject
         }
 
-        let scaledRect = scaled.extent
-        let cropX = scaledRect.origin.x + (scaledRect.width - dstW) / 2.0
-        let cropY = scaledRect.origin.y + (scaledRect.height - dstH) / 2.0
-        let cropRect = CGRect(x: cropX.rounded(), y: cropY.rounded(), width: dstW, height: dstH)
-
+        let maskedBuffer = try obs.generateMaskedImage(
+            ofInstances: obs.allInstances,
+            from: handler,
+            croppedToInstancesExtent: false
+        )
+        let maskedCI = CIImage(cvPixelBuffer: maskedBuffer)
         let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let finalCG = context.createCGImage(scaled, from: cropRect) else {
-            throw ImageProcessorError.renderFailed("Failed to rasterize cropped image")
+        guard let finalCG = context.createCGImage(maskedCI, from: maskedCI.extent) else {
+            throw ImageProcessorError.renderFailed("Failed to render foreground cutout.")
         }
+        try writeCGImage(finalCG, to: destination, format: .png, quality: 1.0, preserveMetadataFrom: source)
+    }
 
+    private func writeCGImage(
+        _ image: CGImage,
+        to destination: URL,
+        format: OutputImageFormat,
+        quality: Double,
+        preserveMetadataFrom: URL?
+    ) throws {
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         let utType: UTType = switch format {
         case .png: .png
         case .jpeg: .jpeg
         case .heic: .heic
+        case .tiff: .tiff
         }
 
         guard let dest = CGImageDestinationCreateWithURL(destination as CFURL, utType.identifier as CFString, 1, nil) else {
@@ -84,7 +139,7 @@ public struct ImageProcessor: Sendable {
         }
 
         var props: [CFString: Any] = [:]
-        if format != .png {
+        if format == .jpeg || format == .heic {
             props[kCGImageDestinationLossyCompressionQuality] = quality
         }
         if let metaURL = preserveMetadataFrom,
@@ -98,26 +153,10 @@ public struct ImageProcessor: Sendable {
             }
         }
 
-        CGImageDestinationAddImage(dest, finalCG, props as CFDictionary)
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             throw ImageProcessorError.writeFailed(destination)
         }
-    }
-
-    /// Exports an image directly to another format without resizing.
-    public func convertImage(source: URL, destination: URL, format: OutputImageFormat, quality: Double = 0.94) throws {
-        guard let cg = loadCGImage(from: source) else {
-            throw ImageProcessorError.unreadableImage(source)
-        }
-        try resizeAndExport(
-            source: source,
-            destination: destination,
-            targetWidth: cg.width,
-            targetHeight: cg.height,
-            format: format,
-            quality: quality,
-            preserveMetadataFrom: source
-        )
     }
 
     /// Packs N frames into a native macOS `apple_desktop:h24` Dynamic Wallpaper `.heic`.
@@ -178,9 +217,36 @@ public struct ImageProcessor: Sendable {
         }
     }
 
+    /// Reads the `apple_desktop:h24` schedule (frame indices + 24-hour time fractions) from a Dynamic `.heic`.
+    public func extractDynamicFrames(from url: URL) -> [DynamicFrameInfo] {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return [] }
+        let count = CGImageSourceGetCount(src)
+        guard count >= 2 else { return [] }
+
+        if let xmp = CGImageSourceCopyMetadataAtIndex(src, 0, nil),
+           let tag = CGImageMetadataCopyTagWithPath(xmp, nil, "apple_desktop:h24" as CFString),
+           let b64 = CGImageMetadataTagCopyValue(tag) as? String,
+           let plistData = Data(base64Encoded: b64),
+           let dict = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+           let ti = dict["ti"] as? [[String: Any]] {
+            let parsed = ti.compactMap { entry -> DynamicFrameInfo? in
+                guard let idx = entry["i"] as? Int, let t = entry["t"] as? Double, idx >= 0, idx < count else {
+                    return nil
+                }
+                return DynamicFrameInfo(index: idx, timeFraction: t)
+            }.sorted { $0.timeFraction < $1.timeFraction }
+            if !parsed.isEmpty { return parsed }
+        }
+
+        // Fallback evenly spaced schedule for solar/multi-frame HEICs
+        return (0..<count).map { i in
+            DynamicFrameInfo(index: i, timeFraction: Double(i) / Double(count))
+        }
+    }
+
     public func inspectImage(at url: URL) -> (width: Int, height: Int, frameCount: Int, isDynamicHEIC: Bool, metadata: MFluxMetadata) {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return (0, 0, 0, false, MFluxMetadata(prompt: nil, seed: nil, model: nil))
+            return (0, 0, 0, false, MFluxMetadata())
         }
         let count = CGImageSourceGetCount(src)
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
@@ -199,8 +265,8 @@ public struct ImageProcessor: Sendable {
         return (w, h, count, isDyn, meta)
     }
 
-    private func parseMFluxMetadata(from props: [CFString: Any]?) -> MFluxMetadata {
-        guard let props else { return MFluxMetadata(prompt: nil, seed: nil, model: nil) }
+    public func parseMFluxMetadata(from props: [CFString: Any]?) -> MFluxMetadata {
+        guard let props else { return MFluxMetadata() }
         var commentText: String?
         if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
            let uc = exif[kCGImagePropertyExifUserComment] as? String {
@@ -209,19 +275,53 @@ public struct ImageProcessor: Sendable {
                   let desc = png[kCGImagePropertyPNGDescription] as? String {
             commentText = desc
         }
-        guard let raw = commentText, let data = raw.data(using: .utf8),
+        guard let raw = commentText else { return MFluxMetadata() }
+        return Self.parseMFluxJSONString(raw)
+    }
+
+    public static func parseMFluxJSONString(_ raw: String) -> MFluxMetadata {
+        guard let data = raw.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return MFluxMetadata(prompt: nil, seed: nil, model: nil)
+            return MFluxMetadata()
         }
         let prompt = json["prompt"] as? String
+        let neg = json["negative_prompt"] as? String
         let seed = json["seed"] as? Int
-        let model = json["model"] as? String
-        return MFluxMetadata(prompt: prompt, seed: seed, model: model)
+        let steps = (json["steps"] as? Int) ?? (json["num_inference_steps"] as? Int)
+        let guidance = json["guidance"] as? Double
+        let model = (json["model"] as? String) ?? (json["model_name"] as? String)
+        let quantize: String?
+        if let qInt = json["quantize"] as? Int {
+            quantize = String(qInt)
+        } else {
+            quantize = json["quantize"] as? String
+        }
+        return MFluxMetadata(
+            prompt: prompt,
+            negativePrompt: neg,
+            seed: seed,
+            steps: steps,
+            guidance: guidance,
+            model: model,
+            quantize: quantize
+        )
     }
 
     public func loadCGImage(from url: URL, frameIndex: Int = 0) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(src, frameIndex, nil)
+    }
+
+    /// Loads a downsampled thumbnail CGImage directly via ImageIO (fast & low memory for large 5120×1440 galleries).
+    public func loadThumbnailCGImage(from url: URL, maxPixelSize: Int = 640, frameIndex: Int = 0) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, frameIndex, opts as CFDictionary)
     }
 
     /// Sets a wallpaper on all connected displays via System Events (reliably persists to macOS Wallpaper Store).

@@ -28,18 +28,29 @@ public enum StudioTab: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 @Observable
 final class AppState {
-    // Navigation
+    // Navigation & Overlays
     var selectedTab: StudioTab = .generate
+    var showOnboarding: Bool = false
+    var lightboxURLs: [URL] = []
+    var lightboxIndex: Int = 0
+    var showLightbox: Bool = false
+    var exportSheetURL: URL? = nil
 
-    // Engine & Models
+    // Hardware & Environment
+    let hardware: SystemHardwareInfo = SystemHardwareInfo.current()
     var engineLocation: EngineLocation = EngineRunner.locateEngine()
     var externalMFluxWarning: String? = nil
     var isInstallingEngine = false
     var engineInstallLog: [String] = []
+    var downloadingModelKey: String? = nil
+    var modelDownloadProgress: Double = 0.0
+    var setupStepIndex: Int = 0 // 0=idle, 1=engine, 2=starter model, 3=verify, 4=complete
+    var setupStatusMessage: String = ""
     var cachedModels: [CachedModelStatus] = []
     var totalCacheSizeBytes: Int64 = 0
+    var freeDiskBytes: Int64? = nil
 
-    // Paths & Settings (persisted)
+    // Persisted Preferences
     var cacheDirectory: URL {
         didSet { UserDefaults.standard.set(cacheDirectory.path, forKey: "cacheDirectory") }
     }
@@ -52,10 +63,19 @@ final class AppState {
     var stillsDirectory: URL {
         didSet { UserDefaults.standard.set(stillsDirectory.path, forKey: "stillsDirectory") }
     }
+    var lowRAMMode: Bool {
+        didSet { UserDefaults.standard.set(lowRAMMode, forKey: "lowRAMMode") }
+    }
+    var playCompletionSound: Bool {
+        didSet { UserDefaults.standard.set(playCompletionSound, forKey: "playCompletionSound") }
+    }
     var hfTokenInput: String = ""
     var hfTokenSaved = false
 
-    // Shared Editor States (for cross-tab handoff like Gallery -> Edit / Upscale / Reuse Prompt)
+    // Saved Prompt Presets
+    var savedPresets: [SavedPromptPreset] = []
+
+    // Generate tab state
     var genPrompt: String = ""
     var genNegativePrompt: String = ""
     var genModel: GenerationModel = .flux3Klein
@@ -66,10 +86,11 @@ final class AppState {
     var genSteps: Int = 16
     var genGuidance: Double = 1.0
     var genSeedText: String = ""
-    var genLockSeed: Bool = false
     var genBatchCount: Int = 1
-    var genLoraPath: String = ""
-    var genLoraScale: Double = 0.8
+    var genLoRAs: [LoRASpec] = []
+    var genInitImage: URL? = nil
+    var genInitStrength: Double = 0.65
+    var genLiveStepPreview: Bool = false
     var genUseSeedVR2: Bool = true
     var genUpscalerModel: UpscalerModel = .seedvr2_7b
     var genSeedVR2Res: Int = 1472
@@ -81,14 +102,16 @@ final class AppState {
     // Edit tab state
     var editReferenceImages: [URL] = []
     var editPrompt: String = ""
-    var editNegativePrompt: String = ""
     var editModel: GenerationModel = .flux3Klein
     var editPreset: AspectPreset = .wide16x9
     var editCustomWidth: Int = 2048
     var editCustomHeight: Int = 1152
     var editQuantize: QuantizationLevel = .q8
     var editSteps: Int = 16
+    var editGuidance: Double = 4.0
     var editSeedText: String = ""
+    var editLoRAs: [LoRASpec] = []
+    var editLiveStepPreview: Bool = false
     var editUseSeedVR2: Bool = true
     var editUpscalerModel: UpscalerModel = .seedvr2_7b
     var editSeedVR2Res: Int = 1472
@@ -129,9 +152,10 @@ final class AppState {
     var latestWallpaperHEIC: URL? = nil
     var latestWallpaperStills: [URL] = []
 
-    // Queue & Status
+    // Queue & Live Step Preview
     var jobs: [StudioJob] = []
     var isProcessingQueue = false
+    var liveStepPreviewURL: URL? = nil
     var statusBanner: String? = nil
 
     // Gallery
@@ -139,12 +163,15 @@ final class AppState {
     var isScanningGallery = false
 
     private let runner = EngineRunner()
+    private let setupRunner = EngineRunner()
     private let processor = ImageProcessor()
     private let modelStore = ModelStore()
+    private let libraryStore = StudioLibraryStore()
 
     init() {
         let fm = FileManager.default
         let pics = fm.homeDirectoryForCurrentUser.appendingPathComponent("Pictures", isDirectory: true)
+        let hw = SystemHardwareInfo.current()
 
         if let savedCache = UserDefaults.standard.string(forKey: "cacheDirectory") {
             self.cacheDirectory = URL(fileURLWithPath: savedCache, isDirectory: true)
@@ -170,7 +197,30 @@ final class AppState {
             self.stillsDirectory = pics.appendingPathComponent("24H Wallpapers Stills", isDirectory: true)
         }
 
-        // Auto-detect main display pixel size for Wallpaper Studio
+        if UserDefaults.standard.object(forKey: "lowRAMMode") != nil {
+            self.lowRAMMode = UserDefaults.standard.bool(forKey: "lowRAMMode")
+        } else {
+            self.lowRAMMode = hw.recommendedLowRAM
+        }
+
+        if UserDefaults.standard.object(forKey: "playCompletionSound") != nil {
+            self.playCompletionSound = UserDefaults.standard.bool(forKey: "playCompletionSound")
+        } else {
+            self.playCompletionSound = true
+        }
+
+        let defaultQ = hw.defaultQuantization()
+        self.genQuantize = defaultQ
+        self.editQuantize = defaultQ
+        self.upscaleQuantize = defaultQ
+        self.wpQuantize = defaultQ
+        if hw.memoryGB < 32 {
+            self.genUpscalerModel = .seedvr2_3b
+            self.editUpscalerModel = .seedvr2_3b
+            self.upscaleModel = .seedvr2_3b
+            self.wpUpscalerModel = .seedvr2_3b
+        }
+
         let detected = DisplayResolutionHelper.mainDisplayPixelSize()
         self.wpTargetWidth = detected.width
         self.wpTargetHeight = detected.height
@@ -179,6 +229,10 @@ final class AppState {
             self.hfTokenInput = token
             self.hfTokenSaved = true
         }
+
+        self.savedPresets = libraryStore.loadPresets()
+        self.jobs = libraryStore.loadHistory()
+        self.showOnboarding = !engineLocation.isReady
 
         refreshEnvironment()
         refreshGallery()
@@ -199,6 +253,17 @@ final class AppState {
         }.count
     }
 
+    func isModelInstalled(_ model: GenerationModel) -> Bool {
+        cachedModels.first(where: { $0.modelKey == model.rawValue })?.isInstalled ?? false
+    }
+
+    func openLightbox(urls: [URL], startAt index: Int = 0) {
+        guard !urls.isEmpty else { return }
+        lightboxURLs = urls
+        lightboxIndex = min(max(0, index), urls.count - 1)
+        showLightbox = true
+    }
+
     func refreshEnvironment() {
         engineLocation = EngineRunner.locateEngine()
         externalMFluxWarning = isProcessingQueue ? nil : EngineRunner.detectExternalMFluxProcess()
@@ -207,9 +272,30 @@ final class AppState {
         Task.detached(priority: .utility) {
             let models = store.scanInstalledModels(in: root)
             let bytes = store.totalCacheSize(in: root)
+            let free = store.freeDiskSpaceBytes(at: root)
             await MainActor.run {
                 self.cachedModels = models
                 self.totalCacheSizeBytes = bytes
+                self.freeDiskBytes = free
+            }
+        }
+    }
+
+    func deleteCachedModel(_ status: CachedModelStatus) {
+        guard let path = status.cachePath else { return }
+        let root = cacheDirectory
+        let store = modelStore
+        Task.detached(priority: .userInitiated) {
+            do {
+                try store.deleteCachedModel(at: path, inside: root)
+                await MainActor.run {
+                    self.showBanner("Removed \(status.name) from cache (\(status.formattedSize) freed).")
+                    self.refreshEnvironment()
+                }
+            } catch {
+                await MainActor.run {
+                    self.showBanner("Failed to delete cache: \(error.localizedDescription)")
+                }
             }
         }
     }
@@ -228,7 +314,7 @@ final class AppState {
         guard !isInstallingEngine else { return }
         isInstallingEngine = true
         engineInstallLog = ["Starting self-contained MLX + mflux runtime setup..."]
-        let runner = self.runner
+        let runner = self.setupRunner
         Task {
             do {
                 let bin = try await runner.installOrUpdateEngine { line in
@@ -251,6 +337,213 @@ final class AppState {
         }
     }
 
+    /// True 1-click zero-Terminal onboarding: installs Python + MLX + mflux via bundled uv,
+    /// downloads a RAM-matched starter AI model (and optional SeedVR2 upscaler), and runs an MLX health check.
+    func runFullAutomaticSetup(starterModel: GenerationModel, alsoDownloadUpscaler: Bool) {
+        guard !isInstallingEngine, downloadingModelKey == nil else { return }
+        isInstallingEngine = true
+        setupStepIndex = 1
+        setupStatusMessage = "Installing self-contained Python 3.12 + Apple MLX engine…"
+        engineInstallLog = ["Step 1/3: Checking / installing local MLX engine via bundled uv…"]
+        let runner = self.setupRunner
+        let cacheRoot = self.cacheDirectory
+        let token = self.hfTokenInput.isEmpty ? nil : self.hfTokenInput
+        let quant = self.hardware.defaultQuantization()
+        let upscaler: UpscalerModel = self.hardware.memoryGB >= 32 ? .seedvr2_7b : .seedvr2_3b
+
+        Task {
+            do {
+                // Step 1: Install engine if not already installed
+                if !EngineRunner.locateEngine().isReady {
+                    let bin = try await runner.installOrUpdateEngine { line in
+                        Task { @MainActor in
+                            self.engineInstallLog.append(line)
+                            if self.engineInstallLog.count > 200 { self.engineInstallLog.removeFirst() }
+                        }
+                    }
+                    self.engineInstallLog.append("Engine installed at \(bin.path)")
+                } else {
+                    self.engineInstallLog.append("MLX Engine already ready.")
+                }
+                self.engineLocation = EngineRunner.locateEngine()
+
+                // Step 2: Download starter model
+                self.setupStepIndex = 2
+                self.downloadingModelKey = starterModel.rawValue
+                self.modelDownloadProgress = 0.02
+                self.setupStatusMessage = "Downloading \(starterModel.shortName) (\(quant.shortLabel))…"
+                self.engineInstallLog.append("Step 2/3: Downloading \(starterModel.displayName)…")
+                try await runner.downloadModel(
+                    modelKey: starterModel.rawValue,
+                    quantize: quant,
+                    cacheRoot: cacheRoot,
+                    hfToken: token,
+                    onLine: { line in
+                        Task { @MainActor in
+                            self.engineInstallLog.append(line)
+                            if self.engineInstallLog.count > 200 { self.engineInstallLog.removeFirst() }
+                        }
+                    },
+                    onProgress: { p in
+                        Task { @MainActor in self.modelDownloadProgress = p }
+                    }
+                )
+
+                if alsoDownloadUpscaler {
+                    self.downloadingModelKey = upscaler.rawValue
+                    self.modelDownloadProgress = 0.02
+                    self.setupStatusMessage = "Downloading \(upscaler.displayName)…"
+                    self.engineInstallLog.append("Downloading super-resolution upscaler \(upscaler.rawValue)…")
+                    try await runner.downloadModel(
+                        modelKey: upscaler.rawValue,
+                        quantize: quant,
+                        cacheRoot: cacheRoot,
+                        hfToken: token,
+                        onLine: { line in
+                            Task { @MainActor in
+                                self.engineInstallLog.append(line)
+                                if self.engineInstallLog.count > 200 { self.engineInstallLog.removeFirst() }
+                            }
+                        },
+                        onProgress: { p in
+                            Task { @MainActor in self.modelDownloadProgress = p }
+                        }
+                    )
+                }
+
+                // Step 3: Verify MLX runtime boots cleanly
+                self.downloadingModelKey = nil
+                self.setupStepIndex = 3
+                self.setupStatusMessage = "Verifying Apple Silicon MLX runtime…"
+                self.engineInstallLog.append("Step 3/3: Running MLX runtime self-check…")
+                try await runner.verifyEngineHealth()
+
+                self.genModel = starterModel
+                self.genSteps = starterModel.defaultSteps
+                self.genGuidance = starterModel.defaultGuidance
+                self.genUseSeedVR2 = alsoDownloadUpscaler
+                self.editUseSeedVR2 = alsoDownloadUpscaler
+                self.wpUseSeedVR2 = alsoDownloadUpscaler
+                self.setupStepIndex = 4
+                self.setupStatusMessage = "All set! Everything is installed and verified."
+                self.engineInstallLog.append("✓ Setup complete. Ready to generate locally.")
+                self.isInstallingEngine = false
+                self.refreshEnvironment()
+                self.showBanner("Setup complete! ImgFlow Studio is ready.")
+            } catch EngineError.cancelled {
+                self.downloadingModelKey = nil
+                self.isInstallingEngine = false
+                self.setupStepIndex = 0
+                self.setupStatusMessage = "Setup cancelled."
+                self.showBanner("Setup cancelled.")
+            } catch {
+                self.downloadingModelKey = nil
+                self.isInstallingEngine = false
+                self.setupStepIndex = 0
+                self.setupStatusMessage = "Setup failed: \(error.localizedDescription)"
+                self.engineInstallLog.append("ERROR: \(error.localizedDescription)")
+                self.showBanner("Setup failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func downloadModel(modelKey: String, displayName: String) {
+        guard downloadingModelKey == nil, !isInstallingEngine else { return }
+        downloadingModelKey = modelKey
+        modelDownloadProgress = 0.02
+        engineInstallLog = ["Downloading \(displayName)…"]
+        let runner = self.setupRunner
+        let cacheRoot = self.cacheDirectory
+        let token = self.hfTokenInput.isEmpty ? nil : self.hfTokenInput
+        let quant = self.genQuantize
+
+        Task {
+            do {
+                try await runner.downloadModel(
+                    modelKey: modelKey,
+                    quantize: quant,
+                    cacheRoot: cacheRoot,
+                    hfToken: token,
+                    onLine: { line in
+                        Task { @MainActor in
+                            self.engineInstallLog.append(line)
+                            if self.engineInstallLog.count > 200 { self.engineInstallLog.removeFirst() }
+                        }
+                    },
+                    onProgress: { p in
+                        Task { @MainActor in self.modelDownloadProgress = p }
+                    }
+                )
+                self.downloadingModelKey = nil
+                self.modelDownloadProgress = 1.0
+                self.refreshEnvironment()
+                self.showBanner("Downloaded \(displayName) cleanly.")
+            } catch EngineError.cancelled {
+                self.downloadingModelKey = nil
+                self.showBanner("Cancelled download for \(displayName).")
+            } catch {
+                self.downloadingModelKey = nil
+                self.showBanner("Download failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func cancelModelDownload() {
+        let runner = self.setupRunner
+        Task { await runner.cancelCurrent() }
+    }
+
+    // MARK: - Prompt Presets & Modifiers
+
+    func applyStyleModifier(_ mod: PromptStyleModifier) {
+        let trimmed = genPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.localizedCaseInsensitiveContains(mod.suffix) { return }
+        genPrompt = trimmed.isEmpty ? mod.suffix : "\(trimmed), \(mod.suffix)"
+    }
+
+    func applyStarterRecipe(_ recipe: StarterRecipe) {
+        genPrompt = recipe.prompt
+        genModel = recipe.model
+        genSteps = recipe.model.defaultSteps
+        genGuidance = recipe.model.defaultGuidance
+        genPreset = recipe.preset
+        genSeedVR2Res = recipe.preset.seedVR2ShortSide
+        showBanner("Loaded starter recipe: \(recipe.title)")
+    }
+
+    func saveCurrentPromptPreset(named name: String) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrompt = genPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, !cleanPrompt.isEmpty else { return }
+        let preset = SavedPromptPreset(
+            name: cleanName,
+            prompt: cleanPrompt,
+            negativePrompt: genNegativePrompt,
+            model: genModel,
+            preset: genPreset,
+            steps: genSteps,
+            guidance: genGuidance
+        )
+        savedPresets.insert(preset, at: 0)
+        try? libraryStore.savePresets(savedPresets)
+        showBanner("Saved prompt preset '\(cleanName)'.")
+    }
+
+    func applySavedPreset(_ preset: SavedPromptPreset) {
+        genPrompt = preset.prompt
+        genNegativePrompt = preset.negativePrompt
+        genModel = preset.model
+        genPreset = preset.preset
+        genSteps = preset.steps
+        genGuidance = preset.guidance
+        showBanner("Applied preset '\(preset.name)'.")
+    }
+
+    func deleteSavedPreset(_ preset: SavedPromptPreset) {
+        savedPresets.removeAll { $0.id == preset.id }
+        try? libraryStore.savePresets(savedPresets)
+    }
+
     // MARK: - Enqueue Actions
 
     func enqueueGenerate() {
@@ -268,8 +561,11 @@ final class AppState {
             guidance: genGuidance,
             seed: Int(genSeedText.trimmingCharacters(in: .whitespaces)),
             batchCount: genBatchCount,
-            loraPath: genLoraPath.isEmpty ? nil : genLoraPath,
-            loraScale: genLoraScale,
+            loras: genLoRAs,
+            initImage: genModel.supportsImg2Img ? genInitImage : nil,
+            initImageStrength: genInitStrength,
+            lowRAM: lowRAMMode,
+            liveStepPreview: genLiveStepPreview,
             useSeedVR2: genUseSeedVR2,
             upscalerModel: genUpscalerModel,
             seedVR2Resolution: genSeedVR2Res,
@@ -287,14 +583,17 @@ final class AppState {
         let req = EditRequest(
             referenceImages: Array(editReferenceImages.prefix(10)),
             prompt: trimmed,
-            negativePrompt: editNegativePrompt.trimmingCharacters(in: .whitespacesAndNewlines),
             model: editModel.supportsEdit ? editModel : .flux3Klein,
             preset: editPreset,
             customWidth: editCustomWidth,
             customHeight: editCustomHeight,
             quantize: editQuantize,
             steps: editSteps,
+            guidance: editGuidance,
             seed: Int(editSeedText.trimmingCharacters(in: .whitespaces)),
+            loras: editLoRAs,
+            lowRAM: lowRAMMode,
+            liveStepPreview: editLiveStepPreview,
             useSeedVR2: editUseSeedVR2,
             upscalerModel: editUpscalerModel,
             seedVR2Resolution: editSeedVR2Res,
@@ -316,6 +615,7 @@ final class AppState {
             exactWidth: upscaleExactFit ? upscaleExactWidth : nil,
             exactHeight: upscaleExactFit ? upscaleExactHeight : nil,
             seed: nil,
+            lowRAM: lowRAMMode,
             outputFormat: upscaleFormat,
             outputDirectory: outputDirectory
         )
@@ -338,6 +638,7 @@ final class AppState {
             dawnMood: wpDawnMood,
             sunsetMood: wpSunsetMood,
             nightMood: wpNightMood,
+            lowRAM: lowRAMMode,
             useSeedVR2: wpUseSeedVR2,
             upscalerModel: wpUpscalerModel,
             seed: Int(wpSeedText.trimmingCharacters(in: .whitespaces)),
@@ -366,9 +667,32 @@ final class AppState {
 
     func clearFinishedJobs() {
         jobs.removeAll { $0.status.isTerminal }
+        try? libraryStore.saveHistory(jobs)
     }
 
-    // MARK: - Cross-Tab Workflows
+    // MARK: - Instant Neural Engine Tools & Cross-Tab Workflows
+
+    func removeBackground(from sourceURL: URL) {
+        let proc = processor
+        let outDir = outputDirectory
+        showBanner("Isolating foreground with Apple Vision…")
+        Task.detached(priority: .userInitiated) {
+            do {
+                let stem = sourceURL.deletingPathExtension().lastPathComponent
+                let dest = outDir.appendingPathComponent("\(stem)_nobg.png")
+                try proc.removeBackground(source: sourceURL, destination: dest)
+                await MainActor.run {
+                    self.latestGeneratedURLs = [dest]
+                    self.refreshGallery()
+                    self.showBanner("Saved transparent cutout: \(dest.lastPathComponent)")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showBanner("Background removal failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
 
     func sendToEdit(_ url: URL) {
         if !editReferenceImages.contains(url) {
@@ -384,15 +708,34 @@ final class AppState {
     }
 
     func reuseMetadata(from item: GalleryItem) {
-        if let p = item.embeddedPrompt, !p.isEmpty {
-            genPrompt = p
+        let meta = item.metadata
+        if let p = meta.prompt, !p.isEmpty { genPrompt = p }
+        if let neg = meta.negativePrompt { genNegativePrompt = neg }
+        if let s = meta.seed { genSeedText = String(s) }
+        if let m = GenerationModel.fromMetadataString(meta.model) {
+            genModel = m
         }
-        if let s = item.embeddedSeed {
-            genSeedText = String(s)
-            genLockSeed = true
+        if let steps = meta.steps, steps >= 2, steps <= 50 {
+            genSteps = steps
+        }
+        if let g = meta.guidance, g >= 1.0, g <= 12.0 {
+            genGuidance = g
         }
         selectedTab = .generate
-        showBanner("Loaded prompt & seed into Generate.")
+        showBanner("Restored full recipe (prompt, seed, model, steps) into Generate.")
+    }
+
+    func trashGalleryItem(_ item: GalleryItem) {
+        NSWorkspace.shared.recycle([item.url]) { _, error in
+            Task { @MainActor in
+                if let error {
+                    self.showBanner("Could not move to Trash: \(error.localizedDescription)")
+                } else {
+                    self.galleryItems.removeAll { $0.id == item.id }
+                    self.showBanner("Moved \(item.title) to Trash.")
+                }
+            }
+        }
     }
 
     func applyDesktop(_ url: URL) {
@@ -443,7 +786,7 @@ final class AppState {
     func showBanner(_ message: String) {
         statusBanner = message
         Task {
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(4.5))
             if self.statusBanner == message {
                 self.statusBanner = nil
             }
@@ -462,7 +805,7 @@ final class AppState {
         Task.detached(priority: .utility) {
             var collected: [GalleryItem] = []
             let fm = FileManager.default
-            let exts: Set<String> = ["png", "jpg", "jpeg", "heic"]
+            let exts: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff"]
 
             func scan(_ dir: URL, category: GalleryCategory) {
                 guard let files = try? fm.contentsOfDirectory(
@@ -484,9 +827,7 @@ final class AppState {
                         pixelHeight: info.height,
                         frameCount: info.frameCount,
                         isDynamicHEIC: info.isDynamicHEIC,
-                        embeddedPrompt: info.metadata.prompt,
-                        embeddedSeed: info.metadata.seed,
-                        embeddedModel: info.metadata.model
+                        metadata: info.metadata
                     ))
                 }
             }
@@ -515,7 +856,9 @@ final class AppState {
 
         Task {
             await executeJob(id: jobID, kind: kind, cacheRoot: cacheRoot, hfToken: hfToken)
+            self.liveStepPreviewURL = nil
             self.isProcessingQueue = false
+            try? self.libraryStore.saveHistory(self.jobs)
             self.refreshGallery()
             self.refreshEnvironment()
             self.processQueueIfNeeded()
@@ -531,13 +874,14 @@ final class AppState {
     private func appendJobLog(id: UUID, line: String) {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             jobs[idx].logTail.append(line)
-            if jobs[idx].logTail.count > 80 {
+            if jobs[idx].logTail.count > 100 {
                 jobs[idx].logTail.removeFirst()
             }
         }
     }
 
     private func executeJob(id: UUID, kind: StudioJobKind, cacheRoot: URL, hfToken: String?) async {
+        let start = Date()
         do {
             let outputs: [URL]
             switch kind {
@@ -558,27 +902,37 @@ final class AppState {
             }
             if let idx = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[idx].status = .completed(outputs)
+                jobs[idx].durationSeconds = Date().timeIntervalSince(start)
+            }
+            if playCompletionSound {
+                NSSound(named: NSSound.Name("Glass"))?.play()
             }
             showBanner("Completed: \(kind.title)")
         } catch EngineError.cancelled {
             if let idx = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[idx].status = .cancelled
+                jobs[idx].durationSeconds = Date().timeIntervalSince(start)
             }
             showBanner("Cancelled: \(kind.title)")
         } catch {
             if let idx = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[idx].status = .failed(error.localizedDescription)
+                jobs[idx].durationSeconds = Date().timeIntervalSince(start)
             }
             showBanner("Failed: \(error.localizedDescription)")
         }
     }
 
+    /// Uses single-process multi-seed batching (`--seed s1 s2 ... --output raw_{seed}.png`) so multi-GB model weights load only ONCE per batch.
     private func runGenerateJob(id: UUID, req: GenerationRequest, cacheRoot: URL, hfToken: String?) async throws -> [URL] {
         let fm = FileManager.default
         try fm.createDirectory(at: req.outputDirectory, withIntermediateDirectories: true)
         let tempDir = fm.temporaryDirectory.appendingPathComponent("imgflow_gen_\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
+
+        let stepDir: URL? = req.liveStepPreview ? tempDir.appendingPathComponent("steps", isDirectory: true) : nil
+        if let stepDir { try fm.createDirectory(at: stepDir, withIntermediateDirectories: true) }
 
         let (baseW, baseH) = req.preset == .custom
             ? AspectPreset.alignedBaseSize(targetWidth: req.customWidth, targetHeight: req.customHeight)
@@ -587,35 +941,56 @@ final class AppState {
             ? (req.customWidth, req.customHeight)
             : req.preset.targetUpscaledSize
 
+        let count = max(1, req.batchCount)
         let baseSeed = req.seed ?? Int.random(in: 1000...999_999)
+        let seeds = (0..<count).map { baseSeed + $0 }
+        let outputTemplate = count > 1
+            ? tempDir.appendingPathComponent("raw_{seed}.png").path
+            : tempDir.appendingPathComponent("raw_\(baseSeed).png").path
+
+        let args = await runner.buildGenerateArguments(
+            request: req,
+            width: baseW,
+            height: baseH,
+            seeds: seeds,
+            outputTemplate: outputTemplate,
+            stepwiseDir: stepDir
+        )
+        let batchSuffix = count > 1 ? " (\(count) images)" : ""
+        updateJob(id: id, stage: "\(req.model.shortName)\(batchSuffix)", progress: 0.02)
+
+        let genWeight = req.useSeedVR2 ? 0.68 : 0.96
+        var stepHandler: (@Sendable (URL) -> Void)?
+        if stepDir != nil {
+            stepHandler = { url in
+                Task { @MainActor in self.liveStepPreviewURL = url }
+            }
+        }
+        try await runner.runGenerate(
+            model: req.model,
+            arguments: args,
+            cacheRoot: cacheRoot,
+            hfToken: hfToken,
+            stepwiseDir: stepDir,
+            onStepImage: stepHandler,
+            onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
+            onProgress: { p in
+                Task { @MainActor in self.updateJob(id: id, stage: "\(req.model.shortName)\(batchSuffix)", progress: 0.02 + p * genWeight) }
+            }
+        )
+
         let slug = slugify(req.prompt)
         var outputs: [URL] = []
-
-        for b in 0..<max(1, req.batchCount) {
-            let curSeed = baseSeed + b
-            let rawURL = tempDir.appendingPathComponent("raw_\(b).png")
-            let args = await runner.buildGenerateArguments(request: req, width: baseW, height: baseH, seed: curSeed, outputPath: rawURL)
-            let batchLabel = req.batchCount > 1 ? " (\(b + 1)/\(req.batchCount))" : ""
-            updateJob(id: id, stage: "\(req.model.shortName)\(batchLabel)", progress: 0.02)
-
-            try await runner.runGenerate(
-                model: req.model,
-                arguments: args,
-                cacheRoot: cacheRoot,
-                hfToken: hfToken,
-                onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
-                onProgress: { p in
-                    let totalFrac = req.useSeedVR2 ? (p * 0.72) : p
-                    let combined = (Double(b) + totalFrac) / Double(max(1, req.batchCount))
-                    Task { @MainActor in self.updateJob(id: id, stage: "\(req.model.shortName)\(batchLabel)", progress: combined) }
-                }
-            )
-
+        for (idx, curSeed) in seeds.enumerated() {
+            let rawURL = tempDir.appendingPathComponent("raw_\(curSeed).png")
+            guard fm.fileExists(atPath: rawURL.path) else { continue }
             let finalURL = req.outputDirectory.appendingPathComponent("\(slug)_\(curSeed).\(req.outputFormat.rawValue)")
+
             if req.useSeedVR2 {
-                let upURL = tempDir.appendingPathComponent("up_\(b).png")
-                let baseStage = "SeedVR2\(batchLabel)"
-                updateJob(id: id, stage: baseStage, progress: (Double(b) + 0.75) / Double(max(1, req.batchCount)))
+                let upURL = tempDir.appendingPathComponent("up_\(curSeed).png")
+                let label = count > 1 ? "SeedVR2 (\(idx + 1)/\(count))" : "SeedVR2 Upscale"
+                let baseFrac = 0.70 + (Double(idx) / Double(count)) * 0.28
+                updateJob(id: id, stage: label, progress: baseFrac)
                 try await runner.runSeedVR2Upscale(
                     upscaler: req.upscalerModel,
                     quantize: req.quantize,
@@ -623,13 +998,14 @@ final class AppState {
                     targetShortSide: req.seedVR2Resolution,
                     softness: req.seedVR2Softness,
                     seed: curSeed,
+                    lowRAM: req.lowRAM,
                     outputPath: upURL,
                     cacheRoot: cacheRoot,
                     hfToken: hfToken,
                     onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
                     onProgress: { p in
-                        let combined = (Double(b) + 0.72 + p * 0.25) / Double(max(1, req.batchCount))
-                        Task { @MainActor in self.updateJob(id: id, stage: baseStage, progress: combined) }
+                        let prog = baseFrac + (p / Double(count)) * 0.28
+                        Task { @MainActor in self.updateJob(id: id, stage: label, progress: min(0.99, prog)) }
                     }
                 )
                 try processor.resizeAndExport(
@@ -656,6 +1032,9 @@ final class AppState {
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
+        let stepDir: URL? = req.liveStepPreview ? tempDir.appendingPathComponent("steps", isDirectory: true) : nil
+        if let stepDir { try fm.createDirectory(at: stepDir, withIntermediateDirectories: true) }
+
         let (baseW, baseH) = req.preset == .custom
             ? AspectPreset.alignedBaseSize(targetWidth: req.customWidth, targetHeight: req.customHeight)
             : req.preset.baseGenerationSize
@@ -665,28 +1044,29 @@ final class AppState {
 
         let seed = req.seed ?? Int.random(in: 1000...999_999)
         let rawURL = tempDir.appendingPathComponent("edited.png")
-        var args = [
-            "--model", req.model.rawValue,
-            "--quantize", String(req.quantize.rawValue),
-            "--width", String(baseW),
-            "--height", String(baseH),
-            "--steps", String(req.steps),
-            "--seed", String(seed),
-            "--image-paths",
-        ] + req.referenceImages.map(\.path) + [
-            "--prompt", req.prompt,
-            "--output", rawURL.path,
-        ]
-        if !req.negativePrompt.isEmpty {
-            args += ["--negative-prompt", req.negativePrompt]
-        }
+        let args = await runner.buildEditArguments(
+            request: req,
+            width: baseW,
+            height: baseH,
+            seed: seed,
+            outputPath: rawURL,
+            stepwiseDir: stepDir
+        )
 
         updateJob(id: id, stage: "\(req.model.shortName) Edit", progress: 0.05)
+        var editStepHandler: (@Sendable (URL) -> Void)?
+        if stepDir != nil {
+            editStepHandler = { url in
+                Task { @MainActor in self.liveStepPreviewURL = url }
+            }
+        }
         try await runner.runEdit(
             model: req.model,
             arguments: args,
             cacheRoot: cacheRoot,
             hfToken: hfToken,
+            stepwiseDir: stepDir,
+            onStepImage: editStepHandler,
             onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
             onProgress: { p in
                 let frac = req.useSeedVR2 ? p * 0.72 : p
@@ -707,6 +1087,7 @@ final class AppState {
                 targetShortSide: req.seedVR2Resolution,
                 softness: req.seedVR2Softness,
                 seed: seed,
+                lowRAM: req.lowRAM,
                 outputPath: upURL,
                 cacheRoot: cacheRoot,
                 hfToken: hfToken,
@@ -747,6 +1128,7 @@ final class AppState {
             targetShortSide: req.targetShortSide,
             softness: req.softness,
             seed: seed,
+            lowRAM: req.lowRAM,
             outputPath: rawUp,
             cacheRoot: cacheRoot,
             hfToken: hfToken,
@@ -798,24 +1180,26 @@ final class AppState {
         let totalStepsCount = Double(phases.count * (req.useSeedVR2 ? 2 : 1) + 1)
         var completedUnits = 0.0
 
-        // 1. Base Day frame
         let dayRaw = tempDir.appendingPathComponent("day_raw.png")
         let aspectLabel = req.targetWidth >= req.targetHeight * 3 ? "Ultra-wide 32:9 panoramic" : "Wide panoramic"
         let dayPrompt = "\(aspectLabel) medium-format photograph of \(req.baseDescription) in crisp bright midday natural sunlight, razor sharp detail, National Geographic / IMAX photorealism, zero text, zero watermark"
 
         updateJob(id: id, stage: "Generating Day base (\(req.model.shortName))", progress: 0.02)
+        var dayArgs = [
+            "--model", req.model.rawValue,
+            "--quantize", req.quantize.rawValue,
+            "--width", String(baseW), "--height", String(baseH),
+            "--steps", String(req.steps),
+            "--seed", String(seed + 1),
+            "--prompt", dayPrompt,
+            "--output", dayRaw.path,
+        ]
+        if req.lowRAM { dayArgs.append("--low-ram") }
+
         let dayUnits = completedUnits
         try await runner.runGenerate(
             model: req.model,
-            arguments: [
-                "--model", req.model.rawValue,
-                "--quantize", String(req.quantize.rawValue),
-                "--width", String(baseW), "--height", String(baseH),
-                "--steps", String(req.steps),
-                "--seed", String(seed + 1),
-                "--prompt", dayPrompt,
-                "--output", dayRaw.path,
-            ],
+            arguments: dayArgs,
             cacheRoot: cacheRoot,
             hfToken: hfToken,
             onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
@@ -841,19 +1225,22 @@ final class AppState {
                 let editPrompt = "The exact same \(aspectLabel.lowercased()) photograph of \(req.baseDescription) with every landmark, terrain contour, structure, and horizon line in the exact same pixel position, transformed into \(phase.moodPrompt), ultra-photorealistic photography, zero text, zero watermark"
                 let stage = "Editing \(phase.label)"
                 updateJob(id: id, stage: stage, progress: completedUnits / totalStepsCount)
+                var editArgs = [
+                    "--model", req.model.rawValue,
+                    "--quantize", req.quantize.rawValue,
+                    "--width", String(baseW), "--height", String(baseH),
+                    "--steps", String(req.steps),
+                    "--seed", String(seed + 10 + i),
+                    "--image-paths", dayRaw.path,
+                    "--prompt", editPrompt,
+                    "--output", phaseRaw.path,
+                ]
+                if req.lowRAM { editArgs.append("--low-ram") }
+
                 let editUnits = completedUnits
                 try await runner.runEdit(
                     model: req.model,
-                    arguments: [
-                        "--model", req.model.rawValue,
-                        "--quantize", String(req.quantize.rawValue),
-                        "--width", String(baseW), "--height", String(baseH),
-                        "--steps", String(req.steps),
-                        "--seed", String(seed + 10 + i),
-                        "--image-paths", dayRaw.path,
-                        "--prompt", editPrompt,
-                        "--output", phaseRaw.path,
-                    ],
+                    arguments: editArgs,
                     cacheRoot: cacheRoot,
                     hfToken: hfToken,
                     onLine: { line in Task { @MainActor in self.appendJobLog(id: id, line: line) } },
@@ -878,6 +1265,7 @@ final class AppState {
                     targetShortSide: shortSide,
                     softness: 0.0,
                     seed: seed + 100 + i,
+                    lowRAM: req.lowRAM,
                     outputPath: upURL,
                     cacheRoot: cacheRoot,
                     hfToken: hfToken,
@@ -896,7 +1284,6 @@ final class AppState {
             packedFrames.append((url: stillURL, timeFraction: phase.timeFraction))
         }
 
-        // Pack native macOS apple_desktop:h24 Dynamic HEIC
         updateJob(id: id, stage: "Packing native macOS Dynamic .heic", progress: 0.96)
         let heicURL = req.wallpaperDirectory.appendingPathComponent("\(req.sceneName).heic")
         try processor.buildDynamicHEIC(frames: packedFrames, lightIndex: lightIdx, darkIndex: darkIdx, outputURL: heicURL)
@@ -911,8 +1298,9 @@ final class AppState {
     }
 
     private func slugify(_ text: String) -> String {
-        let allowed = text.filter { $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" || $0 == "_" }
-        let joined = allowed.split(separator: " ").joined(separator: "_")
-        return String(joined.prefix(40)).isEmpty ? "imgflow" : String(joined.prefix(40))
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let words = text.lowercased().components(separatedBy: allowed.inverted).filter { !$0.isEmpty }.prefix(5)
+        let joined = words.joined(separator: "-")
+        return joined.isEmpty ? "imgflow" : String(joined.prefix(44))
     }
 }

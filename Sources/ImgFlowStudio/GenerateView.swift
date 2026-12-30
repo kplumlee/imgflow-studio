@@ -7,6 +7,8 @@ struct GenerateView: View {
     @Environment(AppState.self) private var state
     @State private var selectedPreviewIndex = 0
     @State private var showAdvanced = false
+    @State private var showSavePresetPopover = false
+    @State private var newPresetName = ""
 
     var body: some View {
         @Bindable var s = state
@@ -14,34 +16,124 @@ struct GenerateView: View {
             // Left: Controls
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Generate Image")
-                        .font(.title2.bold())
+                    HStack {
+                        Text("Generate Image")
+                            .font(.title2.bold())
+                        Spacer()
+                        Menu {
+                            Section("Starter Recipes") {
+                                ForEach(StarterRecipe.curated) { recipe in
+                                    Button("\(recipe.category): \(recipe.title)") {
+                                        state.applyStarterRecipe(recipe)
+                                    }
+                                }
+                            }
+                            if !state.savedPresets.isEmpty {
+                                Section("Your Saved Presets") {
+                                    ForEach(state.savedPresets) { preset in
+                                        Button(preset.name) {
+                                            state.applySavedPreset(preset)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Recipes", systemImage: "sparkles.rectangle.stack")
+                        }
+                        .controlSize(.small)
+
+                        Button {
+                            newPresetName = String(s.genPrompt.prefix(28)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            showSavePresetPopover = true
+                        } label: {
+                            Image(systemName: "bookmark.fill")
+                        }
+                        .controlSize(.small)
+                        .disabled(s.genPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("Save current prompt & settings as a reusable preset")
+                        .popover(isPresented: $showSavePresetPopover) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Save Prompt Preset").font(.headline)
+                                TextField("Preset name", text: $newPresetName)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 240)
+                                HStack {
+                                    Spacer()
+                                    Button("Save") {
+                                        state.saveCurrentPromptPreset(named: newPresetName)
+                                        showSavePresetPopover = false
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
+                                }
+                            }
+                            .padding(14)
+                        }
+                    }
 
                     StudioSectionCard(title: "Prompt") {
                         TextEditor(text: $s.genPrompt)
                             .font(.body)
-                            .frame(minHeight: 100, maxHeight: 160)
+                            .frame(minHeight: 96, maxHeight: 155)
                             .scrollContentBackground(.hidden)
                             .padding(8)
                             .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
 
-                        DisclosureGroup("Negative Prompt (Optional)") {
-                            TextField("Things to avoid (e.g. blurry, watermark, text)", text: $s.genNegativePrompt)
-                                .textFieldStyle(.roundedBorder)
-                                .padding(.top, 4)
+                        // One-click Style Modifiers
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(PromptStyleModifier.curated) { mod in
+                                    Button {
+                                        state.applyStyleModifier(mod)
+                                    } label: {
+                                        Label(mod.name, systemImage: mod.icon)
+                                            .font(.caption2.weight(.medium))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(.secondary.opacity(0.12), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Append: \(mod.suffix)")
+                                }
+                            }
                         }
-                        .font(.caption)
+
+                        if s.genModel.supportsNegativePrompt {
+                            DisclosureGroup("Negative Prompt (Supported by \(s.genModel.shortName))") {
+                                TextField("Things to avoid (e.g. blurry, watermark, distorted hands)", text: $s.genNegativePrompt)
+                                    .textFieldStyle(.roundedBorder)
+                                    .padding(.top, 4)
+                            }
+                            .font(.caption)
+                        }
                     }
 
-                    StudioSectionCard(title: "Model & Quality") {
+                    StudioSectionCard(
+                        title: "Model & Quality",
+                        trailingBadge: state.isModelInstalled(s.genModel) ? "Cached Locally" : "Downloads on First Run"
+                    ) {
                         Picker("Model", selection: $s.genModel) {
                             ForEach(GenerationModel.allCases) { m in
-                                Text(m.displayName).tag(m)
+                                Text("\(m.displayName)\(state.isModelInstalled(m) ? " ✓" : "")").tag(m)
                             }
                         }
                         .onChange(of: s.genModel) { _, newModel in
                             s.genSteps = newModel.defaultSteps
                             s.genGuidance = newModel.defaultGuidance
+                        }
+
+                        HStack(spacing: 6) {
+                            MetricPill(text: s.genModel.categoryTag, tint: .accentColor)
+                            MetricPill(
+                                text: "\(s.genModel.recommendedMinRAMGB) GB+ RAM",
+                                tint: state.hardware.memoryGB >= s.genModel.recommendedMinRAMGB ? .green : .orange
+                            )
+                            if s.genModel.supportsImg2Img {
+                                MetricPill(text: "Img2Img", tint: .purple)
+                            }
+                            if s.genModel.supportsLoRA {
+                                MetricPill(text: "LoRA", tint: .teal)
+                            }
                         }
 
                         Text(s.genModel.summary)
@@ -56,8 +148,8 @@ struct GenerateView: View {
 
                         HStack {
                             Text("Steps: \(s.genSteps)")
-                                .font(.callout)
-                                .frame(width: 80, alignment: .leading)
+                                .font(.callout.monospacedDigit())
+                                .frame(width: 82, alignment: .leading)
                             Slider(value: Binding(
                                 get: { Double(s.genSteps) },
                                 set: { s.genSteps = Int($0.rounded()) }
@@ -67,8 +159,8 @@ struct GenerateView: View {
                         if s.genModel.supportsGuidance {
                             HStack {
                                 Text(String(format: "Guidance: %.1f", s.genGuidance))
-                                    .font(.callout)
-                                    .frame(width: 100, alignment: .leading)
+                                    .font(.callout.monospacedDigit())
+                                    .frame(width: 102, alignment: .leading)
                                 Slider(value: $s.genGuidance, in: 1.0...10.0, step: 0.5)
                             }
                         }
@@ -98,21 +190,26 @@ struct GenerateView: View {
                         }
 
                         HStack {
-                            Stepper("Batch Count: \(s.genBatchCount)", value: $s.genBatchCount, in: 1...8)
+                            Stepper("Batch: \(s.genBatchCount)", value: $s.genBatchCount, in: 1...8)
                             Spacer()
                             Picker("Format", selection: $s.genFormat) {
                                 ForEach(OutputImageFormat.allCases) { f in
                                     Text(f.displayName).tag(f)
                                 }
                             }
-                            .frame(width: 130)
+                            .frame(width: 132)
+                        }
+                        if s.genBatchCount > 1 {
+                            Text("Single-load batching: model loads once and generates all \(s.genBatchCount) seeds back-to-back.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
 
                         HStack {
                             Text("Seed")
                             TextField("Random", text: $s.genSeedText)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 110)
+                                .frame(width: 112)
                             Button {
                                 s.genSeedText = String(Int.random(in: 1000...999_999))
                             } label: {
@@ -122,6 +219,37 @@ struct GenerateView: View {
                             Button("Clear") { s.genSeedText = "" }
                                 .buttonStyle(.borderless)
                                 .font(.caption)
+                        }
+                    }
+
+                    // Optional Image-to-Image for models that support it
+                    if s.genModel.supportsImg2Img {
+                        StudioSectionCard(title: "Image-to-Image (Optional)") {
+                            if let initImg = s.genInitImage {
+                                HStack(spacing: 10) {
+                                    AsyncDiskImage(url: initImg, contentMode: .fill, maxPixelSize: 200, enableDragOut: false)
+                                        .frame(width: 56, height: 42)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(initImg.lastPathComponent).font(.caption.weight(.medium)).lineLimit(1)
+                                        Text(String(format: "Strength: %.0f%%", s.genInitStrength * 100))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Clear") { s.genInitImage = nil }
+                                        .controlSize(.small)
+                                }
+                                Slider(value: $s.genInitStrength, in: 0.1...0.95, step: 0.05)
+                            } else {
+                                ImageFileDropZone(
+                                    title: "Drop Init Image (Img2Img)",
+                                    subtitle: "Supported by \(s.genModel.shortName) — guide composition from an existing photo",
+                                    allowMultiple: false
+                                ) { urls in
+                                    s.genInitImage = urls.first
+                                }
+                            }
                         }
                     }
 
@@ -135,8 +263,8 @@ struct GenerateView: View {
                             }
                             HStack {
                                 Text("Short Side: \(s.genSeedVR2Res)px")
-                                    .font(.caption)
-                                    .frame(width: 120, alignment: .leading)
+                                    .font(.caption.monospacedDigit())
+                                    .frame(width: 124, alignment: .leading)
                                 Slider(value: Binding(
                                     get: { Double(s.genSeedVR2Res) },
                                     set: { s.genSeedVR2Res = Int(($0 / 64.0).rounded()) * 64 }
@@ -144,33 +272,52 @@ struct GenerateView: View {
                             }
                             HStack {
                                 Text(String(format: "Softness: %.2f", s.genSeedVR2Softness))
-                                    .font(.caption)
-                                    .frame(width: 120, alignment: .leading)
+                                    .font(.caption.monospacedDigit())
+                                    .frame(width: 124, alignment: .leading)
                                 Slider(value: $s.genSeedVR2Softness, in: 0.0...1.0, step: 0.05)
                             }
                         }
                     }
 
-                    DisclosureGroup("Advanced (LoRA & Output Folder)", isExpanded: $showAdvanced) {
+                    DisclosureGroup("Advanced (Multi-LoRA, Live Preview & Folder)", isExpanded: $showAdvanced) {
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                TextField("Optional LoRA .safetensors path", text: $s.genLoraPath)
-                                    .textFieldStyle(.roundedBorder)
-                                Button("Browse…") {
-                                    let panel = NSOpenPanel()
-                                    panel.allowedContentTypes = [.data]
-                                    if panel.runModal() == .OK, let u = panel.url {
-                                        s.genLoraPath = u.path
+                            Toggle("Live Step-by-Step Preview (slower VAE decode per step)", isOn: $s.genLiveStepPreview)
+                                .font(.caption)
+
+                            if s.genModel.supportsLoRA {
+                                Divider()
+                                HStack {
+                                    Text("LoRA Stack (\(s.genLoRAs.count))").font(.caption.weight(.semibold))
+                                    Spacer()
+                                    Button("Add LoRA…") {
+                                        let panel = NSOpenPanel()
+                                        panel.allowedContentTypes = [.data]
+                                        if panel.runModal() == .OK, let u = panel.url {
+                                            s.genLoRAs.append(LoRASpec(path: u.path, scale: 0.8))
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                }
+                                ForEach($s.genLoRAs) { $lora in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Toggle("", isOn: $lora.isEnabled).labelsHidden()
+                                            Text(lora.displayName).font(.caption).lineLimit(1)
+                                            Spacer()
+                                            Text(String(format: "%.2f", lora.scale)).font(.caption2.monospacedDigit())
+                                            Button {
+                                                s.genLoRAs.removeAll { $0.id == lora.id }
+                                            } label: {
+                                                Image(systemName: "trash").font(.caption)
+                                            }
+                                            .buttonStyle(.borderless)
+                                        }
+                                        Slider(value: $lora.scale, in: 0.05...1.5, step: 0.05)
                                     }
                                 }
                             }
-                            if !s.genLoraPath.isEmpty {
-                                HStack {
-                                    Text(String(format: "LoRA Scale: %.2f", s.genLoraScale))
-                                        .font(.caption)
-                                    Slider(value: $s.genLoraScale, in: 0.1...1.5, step: 0.05)
-                                }
-                            }
+
+                            Divider()
                             HStack {
                                 Text("Save to: \(s.outputDirectory.lastPathComponent)")
                                     .font(.caption)
@@ -189,6 +336,21 @@ struct GenerateView: View {
                     .padding(12)
                     .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
 
+                    if !s.engineLocation.isReady {
+                        HStack {
+                            Image(systemName: "arrow.down.circle.fill").foregroundStyle(.orange)
+                            Text("MLX Engine not set up yet.")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Button("Run 1-Click Setup…") {
+                                state.showOnboarding = true
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
                     Button {
                         state.enqueueGenerate()
                     } label: {
@@ -203,7 +365,7 @@ struct GenerateView: View {
                 }
                 .padding(18)
             }
-            .frame(minWidth: 380, idealWidth: 420, maxWidth: 480)
+            .frame(minWidth: 395, idealWidth: 435, maxWidth: 495)
 
             // Right: Live Preview Canvas
             VStack(spacing: 12) {
@@ -220,14 +382,30 @@ struct GenerateView: View {
                     .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
                 }
 
-                if !state.latestGeneratedURLs.isEmpty {
+                if let liveStep = state.liveStepPreviewURL, state.activeJob != nil {
+                    ZStack(alignment: .topLeading) {
+                        AsyncDiskImage(url: liveStep, contentMode: .fit, enableDragOut: false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 12))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        Label("Live Step Preview", systemImage: "waveform.path.ecg")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(12)
+                    }
+                } else if !state.latestGeneratedURLs.isEmpty {
                     let safeIdx = min(selectedPreviewIndex, state.latestGeneratedURLs.count - 1)
                     let currentURL = state.latestGeneratedURLs[safeIdx]
 
                     AsyncDiskImage(url: currentURL)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
+                        .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 12))
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .onTapGesture(count: 2) {
+                            state.openLightbox(urls: state.latestGeneratedURLs, startAt: safeIdx)
+                        }
 
                     if state.latestGeneratedURLs.count > 1 {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -236,7 +414,7 @@ struct GenerateView: View {
                                     Button {
                                         selectedPreviewIndex = idx
                                     } label: {
-                                        AsyncDiskImage(url: u, contentMode: .fill)
+                                        AsyncDiskImage(url: u, contentMode: .fill, maxPixelSize: 220)
                                             .frame(width: 96, height: 60)
                                             .clipShape(RoundedRectangle(cornerRadius: 6))
                                             .overlay(
@@ -250,25 +428,60 @@ struct GenerateView: View {
                         }
                     }
 
-                    HStack {
+                    HStack(spacing: 8) {
                         Text(currentURL.lastPathComponent)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
+                        Button("Zoom") { state.openLightbox(urls: state.latestGeneratedURLs, startAt: safeIdx) }
+                        Button("Remove BG") { state.removeBackground(from: currentURL) }
                         Button("Edit") { state.sendToEdit(currentURL) }
                         Button("Upscale") { state.sendToUpscale(currentURL) }
+                        Button("Export…") { state.exportSheetURL = currentURL }
                         Button("Copy") { state.copyImageToClipboard(currentURL) }
-                        Button("Set Desktop") { state.applyDesktop(currentURL) }
                         Button("Finder") { state.revealInFinder(currentURL) }
                     }
                     .controlSize(.small)
                 } else {
-                    ContentUnavailableView(
-                        "Ready to Create",
-                        systemImage: "sparkles.rectangle.stack",
-                        description: Text("Enter any prompt on the left and press ⌘↩ to generate locally with FLUX 3 Image Klein + SeedVR2-7B.")
-                    )
+                    VStack(spacing: 16) {
+                        ContentUnavailableView(
+                            "Ready to Create",
+                            systemImage: "sparkles.rectangle.stack",
+                            description: Text("Write any prompt, pick a Starter Recipe, or stack Style Modifiers — then press ⌘↩ to generate locally on \(state.hardware.summaryLabel).")
+                        )
+
+                        // Quick clickable starter cards
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 10)], spacing: 10) {
+                            ForEach(StarterRecipe.curated.prefix(4)) { recipe in
+                                Button {
+                                    state.applyStarterRecipe(recipe)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            MetricPill(text: recipe.category, tint: .accentColor)
+                                            Spacer()
+                                            Text(recipe.model.shortName)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(recipe.title)
+                                            .font(.callout.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(recipe.prompt)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .frame(maxWidth: 660)
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }

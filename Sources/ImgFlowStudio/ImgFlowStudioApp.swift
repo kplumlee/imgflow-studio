@@ -16,7 +16,7 @@ struct ImgFlowStudioApp: App {
                 .frame(minWidth: 1180, minHeight: 760)
         }
         .windowStyle(.titleBar)
-        .defaultSize(width: 1420, height: 880)
+        .defaultSize(width: 1460, height: 900)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandMenu("Studio") {
@@ -40,6 +40,11 @@ struct ImgFlowStudioApp: App {
                 .keyboardShortcut("r", modifiers: .command)
                 Button("Sync Wallpapers to System Settings") {
                     state.syncSystemWallpapers(reopen: true)
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                Divider()
+                Button("First-Run Engine Setup…") {
+                    state.showOnboarding = true
                 }
             }
         }
