@@ -541,9 +541,16 @@ public struct ImageProcessor: Sendable {
             }
         }
 
-        let heics = (try? fm.contentsOfDirectory(at: normalizedDirURL, includingPropertiesForKeys: nil))?
+        let topItems = (try? fm.contentsOfDirectory(
+            at: normalizedDirURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        // 1. Sync root-level .heic files into ChoiceRequests.ImageFiles
+        let heics = topItems
             .filter { $0.pathExtension.lowercased() == "heic" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
 
         var newEntries: [Data] = []
         var added = 0
@@ -570,8 +577,71 @@ public struct ImageProcessor: Sendable {
             newEntries.append(encoded)
             added += 1
         }
-
         root["ChoiceRequests.ImageFiles"] = newEntries + kept
+
+        // 2. Sync category subfolders containing .heic files into ChoiceRequests.ImageFolders
+        var keptFolders: [Data] = []
+        var existingFolderIDs: [String: String] = [:]
+        if let oldFolders = root["ChoiceRequests.ImageFolders"] as? [Data] {
+            for raw in oldFolders {
+                if let obj = try? PropertyListSerialization.propertyList(from: raw, format: nil) as? [String: Any],
+                   let orig = obj["originalURL"] as? [String: Any],
+                   let rel = orig["relative"] as? String,
+                   rel.hasPrefix(dirPrefix) {
+                    if let id = obj["id"] as? String {
+                        existingFolderIDs[rel] = id
+                    }
+                    for key in ["cloneURL", "copyURL"] {
+                        if let c = obj[key] as? [String: Any],
+                           let cRel = c["relative"] as? String,
+                           let cURL = URL(string: cRel),
+                           cURL.path.hasPrefix(cacheDir.path) {
+                            try? fm.removeItem(at: cURL)
+                        }
+                    }
+                } else {
+                    keptFolders.append(raw)
+                }
+            }
+        }
+
+        let subdirs = topItems
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        var newFolders: [Data] = []
+        var folderWallpaperCount = 0
+        for (idx, folderURL) in subdirs.enumerated() {
+            let folderHeics = (try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil))?
+                .filter { $0.pathExtension.lowercased() == "heic" } ?? []
+            if folderHeics.isEmpty { continue }
+
+            let normalizedFolder = folderURL.standardizedFileURL
+            let rel = normalizedFolder.absoluteString
+            let isNewFolder = existingFolderIDs[rel] == nil
+            let uuid = existingFolderIDs[rel] ?? UUID().uuidString
+            let cloneDir = cacheDir.appendingPathComponent(uuid, isDirectory: true)
+            try? fm.removeItem(at: cloneDir)
+            try fm.copyItem(at: normalizedFolder, to: cloneDir)
+
+            let bm = try normalizedFolder.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let entry: [String: Any] = [
+                "id": uuid,
+                "dateAdded": now.addingTimeInterval(Double(subdirs.count - idx) * 0.01),
+                "originalURL": ["relative": rel],
+                "originalURLBookmarkData": bm,
+                "cloneURL": ["relative": cloneDir.absoluteString],
+                "copyURL": ["relative": cloneDir.absoluteString],
+                "originatingBundleIdentifier": "com.apple.systemevents",
+                "originatingBundleName": "System Events"
+            ]
+            let encoded = try PropertyListSerialization.data(fromPropertyList: entry, format: .binary, options: 0)
+            newFolders.append(encoded)
+            folderWallpaperCount += folderHeics.count
+            if isNewFolder { added += folderHeics.count }
+        }
+        root["ChoiceRequests.ImageFolders"] = newFolders + keptFolders
+
         let outData = try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
         try outData.write(to: plistURL, options: .atomic)
 
@@ -580,7 +650,7 @@ public struct ImageProcessor: Sendable {
         if reopenSettings {
             _ = try? runSimple("/usr/bin/open", ["x-apple.systempreferences:com.apple.Wallpaper-Settings.extension"])
         }
-        return (newEntries.count, added)
+        return (newEntries.count + folderWallpaperCount, added)
     }
 
     private func runSimple(_ path: String, _ args: [String]) throws -> Int32 {

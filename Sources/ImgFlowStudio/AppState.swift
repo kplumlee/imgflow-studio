@@ -1262,11 +1262,12 @@ final class AppState {
             let vidExts: Set<String> = ["mp4", "mov"]
 
             func scan(_ dir: URL, category: GalleryCategory) async {
-                guard let files = try? fm.contentsOfDirectory(
+                guard let enumerator = fm.enumerator(
                     at: dir,
                     includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey],
-                    options: [.skipsHiddenFiles]
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
                 ) else { return }
+                let files = enumerator.compactMap { $0 as? URL }
                 for f in files {
                     if Task.isCancelled { return }
                     let ext = f.pathExtension.lowercased()
